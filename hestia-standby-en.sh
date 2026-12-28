@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #===============================================================================
-# hestia-standby-en.sh - keeps this server as a standby copy of another Hestia server
-# Version 1.0 (2026-12-27)
+# hestia-standby-en.sh - makes this server a replica (standby copy) of another Hestia server
+# #replica #replica hestia panel
+# Version 1.1 (2026-12-28)
 #
 # Run it as root on the STANDBY server. It pulls from the live server over SSH:
 # the accounts and their Hestia settings, the site files, the mail and the databases.
@@ -12,10 +13,15 @@
 #   ./hestia-standby-en.sh setup            setup: the other server, SSH key, checks
 #   ./hestia-standby-en.sh sync [account...] one run (all accounts, or only the ones listed)
 #   ./hestia-standby-en.sh status           when the last copy was made and what is wrong
-#   ./hestia-standby-en.sh timer MIN|off    run on a schedule every MIN minutes / stop the schedule
-#   ./hestia-standby-en.sh takeover         this server takes over the work (switch-over)
+#   ./hestia-standby-en.sh timer MIN|off    run on a schedule every MIN minutes (from 1) / stop the schedule
+#   ./hestia-standby-en.sh takeover [account...]  this server takes over the work: all of it or only the listed accounts
+#   ./hestia-standby-en.sh auto on|off|test     automatic takeover: turn on / turn off / check without changes
+#   ./hestia-standby-en.sh auto pause MIN       pause automatic takeover (before a planned restart; 0 = end the pause)
+#   ./hestia-standby-en.sh unfreeze         resumes copying that was stopped because a page changed
+#   ./hestia-standby-en.sh attack on|off    Under Attack in Cloudflare for the zones of the live server: turn on / put back
 #   ./hestia-standby-en.sh cf-undo          reverts the last change made in Cloudflare
-#   ./hestia-standby-en.sh standby          this server becomes a standby again
+#   ./hestia-standby-en.sh standby [account...]   back to being a copy: the whole server or only the listed accounts
+#   (promote and demote are the same as takeover and standby)
 #
 # Options for sync:
 #   -n, --dry-run          only shows what would change
@@ -34,6 +40,18 @@
 # The settings are kept in /etc/hestia-standby.conf (written by "setup"; it can be
 # edited by hand). There are NO passwords or tokens in it.
 #
+# Automatic takeover is off until you run "auto on". Then this server checks the
+# live one every minute and takes over BY ITSELF, without asking (it also changes the
+# records in Cloudflare), if the live server answers neither on its SSH port nor on its
+# web ports and Cloudflare also reports that it cannot reach its sites. For this the
+# Cloudflare token has to be kept in a file on this server, readable by root only.
+# Optionally it also takes over when the sites return an error or a page has been changed - but only if
+# the same site works on this server. With a live but overloaded server (DDoS) it does not take over; optionally
+# it then turns on Under Attack mode in Cloudflare.
+#
+# This is a copy made at intervals, not real-time replication: whatever was written on the live
+# server after the last copy is not here when it fails. "status" shows how far behind this server is.
+#
 # Coming back after an outage: run the same script on the other server - "setup" there
 # makes it a standby of this one, and "takeover" there moves the work back.
 #===============================================================================
@@ -47,15 +65,18 @@ CONF_FILE="${CONF_FILE:-/etc/hestia-standby.conf}"
 STATE_DIR="${STATE_DIR:-/var/lib/hestia-standby}"
 LOG_FILE="${LOG_FILE:-/var/log/hestia-standby.log}"
 CRON_FILE="${CRON_FILE:-/etc/cron.d/hestia-standby}"
+WATCH_CRON="${WATCH_CRON:-/etc/cron.d/hestia-standby-watch}"
 
 # What "setup" writes to the settings file. A value given as an environment
 # variable takes precedence over the file.
-CONF_KEYS="SRC_HOST SRC_PORT SRC_USER SRC_KEY SRC_PUBLIC_IP DST_IP EXCLUDE_USERS ONLY_USERS SYNC_MAIL EXTRA_EXCLUDES MAX_DELETE MAX_OBJ_DELETE BWLIMIT DB_MIN_INTERVAL DB_QUICK_CHECK DB_FORCE_HOURS KEEP_DUMPS"
+CONF_KEYS="SRC_HOST SRC_PORT SRC_USER SRC_KEY SRC_PUBLIC_IP DST_IP EXCLUDE_USERS ONLY_USERS SYNC_MAIL EXTRA_EXCLUDES MAX_DELETE MAX_OBJ_DELETE BWLIMIT DB_MIN_INTERVAL DB_QUICK_CHECK DB_FORCE_HOURS KEEP_DUMPS DST_PUBLIC_IP CF_TOKEN_FILE AUTO_TAKEOVER AUTO_AFTER_MIN AUTO_MAX_AGE_MIN AUTO_PROBES AUTO_WEB_PORTS AUTO_USERS AUTO_ON_ERROR AUTO_ON_CHANGE AUTO_UAM NOTIFY_EMAIL NOTIFY_CMD"
 declare -A ENVSET=()
 for _k in $CONF_KEYS; do
 	if [ -n "${!_k+x}" ]; then ENVSET[$_k]="${!_k}"; fi
 done
 unset _k
+# automatic takeover is turned on only by the settings file ("auto on"), never by the environment
+unset 'ENVSET[AUTO_TAKEOVER]'
 SRC_HOST=""                 # address of the live server
 SRC_PORT="22"               # SSH port there
 SRC_USER="root"             # user there (must be root)
@@ -73,6 +94,18 @@ DB_MIN_INTERVAL="0"         # databases are checked at most once in this many mi
 DB_QUICK_CHECK="yes"        # skip the dump of databases not written to since the last time
 DB_FORCE_HOURS="24"         # full dump at least once in this many hours, even if it looks unchanged
 KEEP_DUMPS="yes"            # keep the last dump of every database on this server too
+DST_PUBLIC_IP=""            # public address of this server (for Cloudflare; empty = the address from Hestia)
+AUTO_TAKEOVER="no"          # automatic takeover; only "auto on" turns it on
+AUTO_AFTER_MIN="3"          # after how many minutes without an answer this server takes over by itself (from 2)
+AUTO_USERS=""               # only these accounts are taken over automatically (empty = the whole server)
+AUTO_ON_ERROR="no"          # also take over when the server is alive but the sites return an error (5xx)
+AUTO_ON_CHANGE="no"         # also take over when a page has been changed (copying stops in any case)
+AUTO_UAM="no"               # with a live but overloaded server (DDoS) turn on Under Attack in Cloudflare by itself
+AUTO_MAX_AGE_MIN="180"      # no automatic takeover if the last full copy is older than this many minutes
+AUTO_PROBES=""              # sites used to ask Cloudflare whether it reaches the live server
+AUTO_WEB_PORTS="80 443"     # web ports of the live server that are checked directly
+NOTIFY_EMAIL=""             # e-mail address for the automatic takeover notices
+NOTIFY_CMD=""               # your own command for notices: $1 is the title, $2 the text
 
 # For tests and non-standard installs (as environment variables only)
 HESTIA="${HESTIA:-/usr/local/hestia}"
@@ -86,17 +119,32 @@ R_MYSQLDUMP="${R_MYSQLDUMP:-}"
 WEB_TEST_CMD="${WEB_TEST_CMD:-}"
 # Cloudflare: the token is asked for when needed; it can also come from the CF_API_TOKEN
 # variable or from a file (--cf-token-file). NO token goes into the script or the settings file.
+# Only for automatic takeover the token is kept in a separate file readable by root only;
+# the settings file holds the path to it (CF_TOKEN_FILE).
 CF_API="${CF_API:-https://api.cloudflare.com/client/v4}"
 CF_TOKEN_FILE="${CF_TOKEN_FILE:-}"
 CF_OLD_IP="${CF_OLD_IP:-}"
 CF_NEW_IP="${CF_NEW_IP:-}"
 CF_TOKEN_ENV="${CF_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}"
 unset CF_API_TOKEN CLOUDFLARE_API_TOKEN      # so programs started from here do not inherit it
+AUTO_PROBE_BASE="${AUTO_PROBE_BASE:-}"       # for tests only: used instead of https://SITE
+AUTO_RETRY_SLEEP="${AUTO_RETRY_SLEEP:-15}"
+AUTO_RECHECK_SEC="${AUTO_RECHECK_SEC:-15}"   # after waiting this many seconds the server is checked again before a takeover
+AUTO_LOCAL_BASE="${AUTO_LOCAL_BASE:-}"       # for tests only: used instead of the addresses of this server
+R_LOADCMD="${R_LOADCMD:-}"                   # for tests only: used instead of reading the load over SSH
+# A live server counts as overloaded (and is not taken over automatically) at a load above this many times
+# the number of cores, or at this many open connections to its web ports
+AUTO_LOAD_FACTOR="${AUTO_LOAD_FACTOR:-3}"
+AUTO_MAX_CONNS="${AUTO_MAX_CONNS:-2000}"
 #-------------------------------------------------------------------------------
 
 RE_USER='^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
 RE_DB='^[A-Za-z0-9_.-]{1,64}$'
 RE_TPL='^[A-Za-z0-9._-]+$'
+RE_PROBE='^[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9._~/-]*)?$'
+RE_PROBES='^[A-Za-z0-9._~/ -]*$'
+RE_PORTS='^[0-9 ]*$'
+RE_EMAIL='^[^[:space:]<>,;]+@[^[:space:]<>,;]+$'
 RE_OBJ="^[^[:space:]'\"/\\\\]+\$"
 JSEP=$'\x1f'
 
@@ -113,10 +161,17 @@ MASTER_UP="no"
 RESTART_NEEDED="no"
 N_OK=0 N_WARN=0 N_FAIL=0
 CF_TOKEN="" CF_ASK="no" CF_HTTP="" CF_ERR=""
+AUTO_MODE="no" AUTO_CONFIRMED="no" CF_UFILE="" CF_N_OK=0 CF_N_ALL=0 CRONS_RESUMED=0
+H_SSH="no" H_WEB="no" H_CF="" H_BAD="" H_CHG="" H_VERDICT="unknown" PRE_REASON=""
+OVL_STATE="" OVL_LOAD="" OVL_CORES="" OVL_CONNS="" UAM_N=0 UAM_SKIP=0 UAM_NAMES="" UAM_ERR="" PRE_OK=0 PRE_ALL=0
+declare -a UAM_Z=()
+WS_FIRST=0 WS_LAST=0 WS_DOWNS=0 WS_KIND="" WS_NOTED=""
 SELF=$(readlink -f "$0" 2> /dev/null || echo "$0")
 declare -a PROBLEMS=() ARGS_USERS=() U_NOTES=() R_USERS=() SSH_OPTS=() SSH_BASE=()
 declare -A L_CONF=() R_CONF=() L_IPNAT=() R_IPNAT=() CF_LOCAL=() CF_LMAIL=()
 declare -a CF_ZONE_ID=() CF_ZONE_NAME=() CF_R_ZONE=() CF_R_ID=() CF_R_TYPE=() CF_R_NAME=() CF_R_C64=() CF_R_PROX=()
+declare -a CFP_PICK=() CFP_NEW=() CFP_LEFT=() CF_USERS=() PICKED=() TAKEN_SKIPPED=()
+SCOPE="all"
 U_RESULT="ok"
 DUMP_EXTRA="" R_SAME="no" R_DATADIR=""
 L_DEF_IP="" R_DUMP="" R_SQL="" R_SQLVER="" R_RSYNC="no" R_SEEN="" L_SQL="" RSH_E="" ROOT_USER="admin" QC_OK="no" QC_PREFIX=""
@@ -213,6 +268,14 @@ ago() { # seconds -> "5 min ago"
 		printf '%s days ago' "$((s / 86400))"
 	fi
 }
+# A number from a file; 0 if the file is missing, empty or damaged (e.g. after a full disk) - otherwise
+# the arithmetic on an empty value would abort the whole run.
+file_num() {
+	local v=""
+	[ -r "$1" ] && IFS= read -r v < "$1"
+	[[ "$v" =~ ^[0-9]{1,15}$ ]] || v=0
+	printf '%s' "$((10#$v))"
+}
 q() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 # pads text to a given width, counting characters rather than bytes,
 # whatever the locale of the environment is
@@ -301,6 +364,10 @@ config_load() {
 		done < "$CONF_FILE"
 	fi
 	for k in "${!ENVSET[@]}"; do printf -v "$k" '%s' "${ENVSET[$k]}"; done
+	# "08" is not a number to bash arithmetic - leading zeros are removed
+	for k in MAX_DELETE MAX_OBJ_DELETE BWLIMIT DB_MIN_INTERVAL DB_FORCE_HOURS AUTO_AFTER_MIN AUTO_MAX_AGE_MIN; do
+		if [[ "${!k}" =~ ^[0-9]{1,9}$ ]]; then printf -v "$k" '%s' "$((10#${!k}))"; fi
+	done
 	[ -r "$CONF_FILE" ]
 }
 config_check() {
@@ -311,13 +378,22 @@ config_check() {
 	[[ "$SRC_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Invalid user: '$SRC_USER'"
 	[[ "$SRC_KEY" =~ ^/[^[:space:]]+$ ]] || die "The path to the SSH key must be absolute and without spaces: '$SRC_KEY'"
 	[[ "$STATE_DIR" =~ ^/[^[:space:]]+$ ]] || die "STATE_DIR must be an absolute path without spaces: '$STATE_DIR'"
-	for k in MAX_DELETE MAX_OBJ_DELETE BWLIMIT DB_MIN_INTERVAL DB_FORCE_HOURS; do
+	for k in MAX_DELETE MAX_OBJ_DELETE BWLIMIT DB_MIN_INTERVAL DB_FORCE_HOURS AUTO_AFTER_MIN AUTO_MAX_AGE_MIN; do
 		[[ "${!k}" =~ ^[0-9]{1,9}$ ]] || die "The setting $k must be a number, but it is '${!k}' ($CONF_FILE)"
 	done
-	for k in SYNC_MAIL DB_QUICK_CHECK KEEP_DUMPS; do
+	for k in SYNC_MAIL DB_QUICK_CHECK KEEP_DUMPS AUTO_TAKEOVER AUTO_ON_ERROR AUTO_ON_CHANGE AUTO_UAM; do
 		[[ "${!k}" =~ ^(yes|no)$ ]] || die "The setting $k must be yes or no, but it is '${!k}' ($CONF_FILE)"
 	done
 	if [ -n "$DST_IP" ] && ! is_ipv4 "$DST_IP"; then die "Invalid address in DST_IP: '$DST_IP'"; fi
+	if [ -n "$DST_PUBLIC_IP" ] && ! is_ipv4 "$DST_PUBLIC_IP"; then die "Invalid address in DST_PUBLIC_IP: '$DST_PUBLIC_IP'"; fi
+	[ "$((10#$AUTO_AFTER_MIN))" -ge 1 ] || die "The setting AUTO_AFTER_MIN must be at least 1 ($CONF_FILE)"
+	[[ "$AUTO_WEB_PORTS" =~ $RE_PORTS ]] || die "The setting AUTO_WEB_PORTS must be a space-separated list of ports, but it is '$AUTO_WEB_PORTS' ($CONF_FILE)"
+	[[ "$AUTO_PROBES" =~ $RE_PROBES ]] || die "The setting AUTO_PROBES contains a character that is not allowed: '$AUTO_PROBES' ($CONF_FILE)"
+	if [ -n "$NOTIFY_EMAIL" ] && ! [[ "$NOTIFY_EMAIL" =~ $RE_EMAIL ]]; then die "Invalid address in NOTIFY_EMAIL: '$NOTIFY_EMAIL'"; fi
+	if [ -n "$CF_TOKEN_FILE" ] && ! [[ "$CF_TOKEN_FILE" =~ ^/[^[:space:]]+$ ]]; then die "CF_TOKEN_FILE must be a full path without spaces: '$CF_TOKEN_FILE'"; fi
+	for k in $AUTO_USERS; do
+		[[ "$k" =~ $RE_USER ]] || die "Invalid account name in AUTO_USERS: '$k' ($CONF_FILE)"
+	done
 	return 0
 }
 config_save() {
@@ -361,12 +437,40 @@ config_save() {
 		echo "DB_FORCE_HOURS=\"$DB_FORCE_HOURS\""
 		echo "# Whether to keep the last dump of every database in $STATE_DIR/db: yes or no"
 		echo "KEEP_DUMPS=\"$KEEP_DUMPS\""
+		echo
+		echo "# Public address of this server - Cloudflare points to it after a takeover (empty = the address from Hestia)"
+		echo "DST_PUBLIC_IP=\"$DST_PUBLIC_IP\""
+		echo "# File with the Cloudflare API token (root only, chmod 600). The token itself is NOT written here."
+		echo "CF_TOKEN_FILE=\"$CF_TOKEN_FILE\""
+		echo
+		echo "# Automatic takeover: yes or no. Turn it on with \"$SELF auto on\" - editing it here is not enough,"
+		echo "# because the confirmed addresses are required too."
+		echo "AUTO_TAKEOVER=\"$AUTO_TAKEOVER\""
+		echo "# After how many minutes without an answer this server takes over by itself"
+		echo "AUTO_AFTER_MIN=\"$AUTO_AFTER_MIN\""
+		echo "# Take over automatically only these accounts (space-separated); empty = the whole server"
+		echo "AUTO_USERS=\"$AUTO_USERS\""
+		echo "# Also take over when the server is alive but the sites return an error (500, 502, 503...): yes or no"
+		echo "AUTO_ON_ERROR=\"$AUTO_ON_ERROR\""
+		echo "# Also take over when a page has been changed: yes or no (copying stops in any case)"
+		echo "AUTO_ON_CHANGE=\"$AUTO_ON_CHANGE\""
+		echo "# With a live but overloaded server (DDoS) turn on Under Attack in Cloudflare by itself: yes or no"
+		echo "AUTO_UAM=\"$AUTO_UAM\""
+		echo "# No automatic takeover if the last full copy is older than this many minutes"
+		echo "AUTO_MAX_AGE_MIN=\"$AUTO_MAX_AGE_MIN\""
+		echo "# Sites (space-separated; SITE/path is allowed) used to ask Cloudflare whether it reaches the live server"
+		echo "AUTO_PROBES=\"$AUTO_PROBES\""
+		echo "# Web ports of the live server that are checked directly from here"
+		echo "AUTO_WEB_PORTS=\"$AUTO_WEB_PORTS\""
+		echo "# Notices: e-mail and/or your own command (\$1 is the title, \$2 the text), e.g. curl to Telegram or Slack"
+		echo "NOTIFY_EMAIL=\"$NOTIFY_EMAIL\""
+		echo "NOTIFY_CMD=\"$NOTIFY_CMD\""
 	} > "$tmp" || return 1
 	chmod 600 "$tmp" && mv "$tmp" "$CONF_FILE"
 }
 
 state_init() {
-	mkdir -p "$STATE_DIR" "$STATE_DIR/digest" "$STATE_DIR/failed" "$STATE_DIR/status" "$STATE_DIR/orig" "$STATE_DIR/db" "$STATE_DIR/prev" "$STATE_DIR/stage" "$STATE_DIR/partial" 2> /dev/null \
+	mkdir -p "$STATE_DIR" "$STATE_DIR/digest" "$STATE_DIR/failed" "$STATE_DIR/status" "$STATE_DIR/orig" "$STATE_DIR/db" "$STATE_DIR/prev" "$STATE_DIR/stage" "$STATE_DIR/partial" "$STATE_DIR/taken" 2> /dev/null \
 		|| die "Cannot create $STATE_DIR"
 	chmod 700 "$STATE_DIR"
 	if [ -f "$LOG_FILE" ] && [ "$(stat -c %s "$LOG_FILE" 2> /dev/null || echo 0)" -gt 20000000 ]; then
@@ -1073,7 +1177,7 @@ sync_db() {
 	part="$sd/$db.sql.gz.part"
 
 	if [ "$FORCE" != "yes" ] && [ "$DB_MIN_INTERVAL" -gt 0 ] && [ -f "$sd/$db.time" ] \
-		&& [ $((now - $(cat "$sd/$db.time"))) -lt $((DB_MIN_INTERVAL * 60)) ] && [ -f "$sd/$db.sha" ]; then
+		&& [ $((now - $(file_num "$sd/$db.time"))) -lt $((DB_MIN_INTERVAL * 60)) ] && [ -f "$sd/$db.sha" ]; then
 		return 0
 	fi
 
@@ -1096,8 +1200,8 @@ sync_db() {
 			fi
 			if [ -n "$fp" ] && [ "$FORCE" != "yes" ] && [ -f "$sd/$db.sha" ] && [ -f "$sd/$db.fp" ] && [ -f "$sd/$db.rts" ] && [ -f "$sd/$db.full" ] \
 				&& [ "$(cat "$sd/$db.fp")" = "$fp" ] \
-				&& [ $((up + 2)) -ge $((rts - $(cat "$sd/$db.rts"))) ] \
-				&& [ $((now - $(cat "$sd/$db.full"))) -lt $((DB_FORCE_HOURS * 3600)) ] \
+				&& [ $((up + 2)) -ge $((rts - $(file_num "$sd/$db.rts"))) ] \
+				&& [ $((now - $(file_num "$sd/$db.full"))) -lt $((DB_FORCE_HOURS * 3600)) ] \
 				&& db_exists_local "$db"; then
 				[ "$DRY" = "yes" ] || printf '%s\n' "$now" > "$sd/$db.time"
 				DB_SAME=$((DB_SAME + 1))
@@ -1336,7 +1440,7 @@ connect_or_report() {
 	local since
 	if ssh_open && remote_facts; then
 		if [ -f "$STATE_DIR/unreachable" ]; then
-			since=$(date -d "@$(cat "$STATE_DIR/unreachable")" '+%F %H:%M' 2> /dev/null)
+			since=$(date -d "@$(file_num "$STATE_DIR/unreachable")" '+%F %H:%M' 2> /dev/null)
 			rm -f "$STATE_DIR/unreachable"
 			log "the connection to $SRC_HOST is back (it was down since $since)"
 			notify_panel "The connection to the live server $SRC_HOST is back (it was down since $since)."
@@ -1352,19 +1456,24 @@ connect_or_report() {
 		echo "  If it is really down and this one must take over: $SELF takeover" >&2
 		notify_panel "No connection to the live server $SRC_HOST ($CONN_ERR). If it is down: $SELF takeover"
 	elif [ "$QUIET" != "yes" ]; then
-		err "No connection to the live server $SRC_HOST:$SRC_PORT ($CONN_ERR) since $(date -d "@$(cat "$STATE_DIR/unreachable")" '+%F %H:%M'). Nothing was changed here."
+		err "No connection to the live server $SRC_HOST:$SRC_PORT ($CONN_ERR) since $(date -d "@$(file_num "$STATE_DIR/unreachable")" '+%F %H:%M'). Nothing was changed here."
 	fi
 	return 1
 }
 users_to_sync() {
 	local u
-	SYNC_USERS=()
+	SYNC_USERS=() TAKEN_SKIPPED=()
 	for u in ${R_USERS[@]+"${R_USERS[@]}"}; do
 		[ "$u" = "$ROOT_USER" ] && continue
 		[ "$u" = "${R_CONF[ROOT_USER]:-admin}" ] && continue
 		in_list "$u" "$EXCLUDE_USERS" && continue
 		if [ -n "$ONLY_USERS" ] && ! in_list "$u" "$ONLY_USERS"; then continue; fi
 		if [ "${#ARGS_USERS[@]}" -gt 0 ] && ! in_list "$u" "${ARGS_USERS[*]}"; then continue; fi
+		# taken over here: it works on this server - copying from there would wipe its new data
+		if is_taken "$u"; then
+			TAKEN_SKIPPED+=("$u")
+			continue
+		fi
 		SYNC_USERS+=("$u")
 	done
 }
@@ -1383,11 +1492,15 @@ do_sync() {
 	fi
 	[ "$role" = "standby" ] || die "This server is not set up as a standby yet - run: $SELF setup"
 	lock_take
+	# a takeover may have finished just before the lock was taken
+	[ "$(role_get)" = "standby" ] || fatal "The role of this server has just changed - nothing was copied."
 	local_facts
 	pick_dst_ip || fatal "Hestia on this server has no IP address at all (v-list-sys-ips)."
 	t0=$(date +%s)
 	[ "$DRY" = "yes" ] && info "Check only - nothing will be changed"
 	connect_or_report || exit 2
+	# a changed page on a watched site: nothing is copied, so that the clean copy stays here
+	sync_guard || exit 1
 	[ "$R_SAME" = "no" ] || fatal "The address $SRC_HOST leads to this very server - the standby and the live server must be different machines. Fix it with: $SELF setup"
 	systems_match || fatal "The two servers run different web servers, the site settings cannot be carried over:$SYS_DIFF"
 	[ "$R_RSYNC" = "yes" ] || fatal "There is no rsync on the live server (apt install rsync there)."
@@ -1409,9 +1522,16 @@ do_sync() {
 	fi
 	users_to_sync
 	for u in ${ARGS_USERS[@]+"${ARGS_USERS[@]}"}; do
-		in_list "$u" "${SYNC_USERS[*]:-}" || warn "The account '$u' does not exist on the live server or is excluded from copying."
+		if in_list "$u" "${TAKEN_SKIPPED[*]:-}"; then
+			warn "The account '$u' has been taken over here and is not copied. To make it a copy again: $SELF standby $u"
+		elif ! in_list "$u" "${SYNC_USERS[*]:-}"; then
+			warn "The account '$u' does not exist on the live server or is excluded from copying."
+		fi
 	done
-	if [ "${#SYNC_USERS[@]}" -eq 0 ]; then
+	if [ "${#ARGS_USERS[@]}" -eq 0 ] && [ "${#TAKEN_SKIPPED[@]}" -gt 0 ]; then
+		note "Taken over here (not copied): ${TAKEN_SKIPPED[*]}"
+	fi
+	if [ "${#SYNC_USERS[@]}" -eq 0 ] && [ "${#TAKEN_SKIPPED[@]}" -eq 0 ]; then
 		warn "There are no accounts to copy."
 	fi
 	N_OK=0 N_WARN=0 N_FAIL=0 RESTART_NEEDED="no"
@@ -1435,6 +1555,7 @@ do_sync() {
 		for h in "$STATE_DIR"/digest/*; do
 			[ -f "$h" ] || continue
 			x="${h##*/}"
+			is_taken "$x" && continue
 			in_list "$x" "${R_USERS[*]:-}" || warn "The account $x exists here but no longer exists on the live server - not deleting it. If it should go: v-delete-user $x"
 		done
 	fi
@@ -1472,14 +1593,14 @@ timer_minutes() {
 	sed -n 's/^# interval=\([0-9]*\)$/\1/p' "$CRON_FILE" | head -n1
 }
 do_status() {
-	local role now f u t r x age line first m bad=0
+	local role now f u t r x age line first m s bad=0
 	config_load || die "No settings ($CONF_FILE) - run: $SELF setup"
 	state_init
 	role=$(role_get)
 	now=$(date +%s)
 	printf '%sStandby server - status%s\n' "$C_B" "$C_0"
 	case "$role" in
-		standby) echo "  Role:      standby - a copy of $SRC_HOST (since $(role_since))" ;;
+		standby) echo "  Role:      standby (replica) - a copy of $SRC_HOST (since $(role_since))" ;;
 		active)
 			echo "  Role:      LIVE - this server took over the work on $(role_since)"
 			echo "             The sync from $SRC_HOST is stopped. To go back: $SELF standby"
@@ -1491,15 +1612,58 @@ do_status() {
 	else
 		echo "  Schedule:  none (run by hand) - $SELF timer 15"
 	fi
+	if [ -f "$STATE_DIR/under-attack" ]; then
+		t=$(sed -n 's/^time=//p' "$STATE_DIR/under-attack")
+		[[ "$t" =~ ^[0-9]+$ ]] || t="$now"
+		echo "  Attack:    ${C_Y}Under Attack was turned on from here${C_0} (in Cloudflare) at $(date -d "@$t" '+%F %H:%M') for:$(awk -F'\t' '$1 == "z" { printf " %s", $3 }' "$STATE_DIR/under-attack")"
+		echo "             while it is on there is no automatic takeover; to turn it off: $SELF attack off"
+	fi
+	if [ -f "$STATE_DIR/freeze" ]; then
+		t=$(sed -n 's/^time=//p' "$STATE_DIR/freeze")
+		[[ "$t" =~ ^[0-9]+$ ]] || t="$now"
+		echo "  Copying:   ${C_R}STOPPED${C_0} at $(date -d "@$t" '+%F %H:%M') - changed page on$(sed -n 's/^sites=//p' "$STATE_DIR/freeze"); to resume: $SELF unfreeze"
+		bad=1
+	fi
+	if [ "$role" = "standby" ] && [ "$AUTO_TAKEOVER" = "yes" ]; then
+		t=$(cat "$STATE_DIR/watch.last" 2> /dev/null)
+		[[ "$t" =~ ^[0-9]+$ ]] || t=0
+		s=$(cat "$STATE_DIR/auto-pause" 2> /dev/null)
+		if [[ "$s" =~ ^[0-9]+$ ]] && [ "$now" -lt "$s" ]; then
+			echo "  Takeover:  automatic, but ${C_Y}PAUSED until $(date -d "@$s" '+%H:%M')${C_0} - to end the pause: $SELF auto pause 0"
+		elif [ "$t" -gt 0 ] && [ $((now - t)) -le 300 ]; then
+			echo "  Takeover:  AUTOMATIC after $AUTO_AFTER_MIN min without an answer (last check $(ago $((now - t))))"
+		else
+			echo "  Takeover:  automatic, but ${C_R}the check is not running${C_0} - see $WATCH_CRON and cron; run: $SELF auto test"
+			bad=1
+		fi
+		if [ -n "$AUTO_USERS" ]; then echo "             only for the accounts: $AUTO_USERS"; fi
+		echo "             on: a full outage$([ "$AUTO_ON_ERROR" = "yes" ] && echo ", site errors")$([ "$AUTO_ON_CHANGE" = "yes" ] && echo ", a changed page"); watched content: $(expect_count) sites"
+		if [ "$AUTO_UAM" = "yes" ]; then echo "             on an overload (DDoS): turns on Under Attack in Cloudflare"; fi
+		x=$(sed -n 's/^downs=//p' "$STATE_DIR/watch" 2> /dev/null)
+		if [[ "$x" =~ ^[1-9][0-9]*$ ]]; then
+			case "$(sed -n 's/^kind=//p' "$STATE_DIR/watch" 2> /dev/null)" in
+				changed) echo "             ${C_Y}changed page on a watched site - $x checks in a row${C_0}" ;;
+				degraded) echo "             ${C_Y}the sites on $SRC_HOST do not work while it is alive - $x checks in a row${C_0}" ;;
+				*) echo "             ${C_Y}$SRC_HOST does not answer - $x checks in a row${C_0}" ;;
+			esac
+		fi
+	elif [ "$role" = "standby" ]; then
+		echo "  Takeover:  by hand ($SELF takeover); automatic: $SELF auto on"
+	elif [ "$role" = "active" ] && [ -f "$STATE_DIR/auto-took" ]; then
+		echo "             The takeover was automatic; you will be told when $SRC_HOST answers again."
+	fi
 	if [ "$role" = "standby" ]; then
 		if [ -f "$STATE_DIR/unreachable" ]; then
-			echo "  Link:      ${C_R}DOWN since $(date -d "@$(cat "$STATE_DIR/unreachable")" '+%F %H:%M')${C_0} (as of the last run)"
+			echo "  Link:      ${C_R}DOWN since $(date -d "@$(file_num "$STATE_DIR/unreachable")" '+%F %H:%M')${C_0} (as of the last run)"
 			bad=1
 		fi
 		if [ -r "$STATE_DIR/last" ]; then
 			t=$(sed -n 's/^end=//p' "$STATE_DIR/last")
 			[[ "$t" =~ ^[0-9]+$ ]] || t="$now"
 			echo "  Last run:  $(date -d "@$t" '+%F %H:%M') ($(ago $((now - t)))) - $(sed -n 's/^ok=//p' "$STATE_DIR/last") ok, $(sed -n 's/^warn=//p' "$STATE_DIR/last") with notes, $(sed -n 's/^fail=//p' "$STATE_DIR/last") failed"
+			s=$(sed -n 's/^start=//p' "$STATE_DIR/last")
+			[[ "$s" =~ ^[0-9]+$ ]] || s="$t"
+			echo "  Lag:       the data here is from $(date -d "@$s" '+%H:%M') ($(ago $((now - s))))"
 			if [ -n "$m" ] && [ $((now - t)) -gt $((m * 60 * 3 + 600)) ]; then
 				echo "             ${C_Y}According to the schedule it should have run more recently - check cron and $LOG_FILE${C_0}"
 				bad=1
@@ -1522,7 +1686,12 @@ do_status() {
 			IFS= read -r r
 		} < "$f"
 		age="none"
-		[ -r "$f.ok" ] && age=$(ago $((now - $(cat "$f.ok"))))
+		t=$(file_num "$f.ok")
+		[ "$t" -gt 0 ] && age=$(ago $((now - t)))
+		if is_taken "$u"; then
+			printf '  %s%s%s\n' "$(pad "$u" 24)" "$(pad "$age" 18)" "${C_B}TAKEN OVER HERE${C_0} at $(taken_since "$u") - works on this server, not copied"
+			continue
+		fi
 		case "$r" in
 			ok) x="${C_G}ok${C_0}" ;;
 			warn) x="${C_Y}with notes${C_0}" ;;
@@ -1557,14 +1726,14 @@ do_timer() {
 	fi
 	[[ "$arg" =~ ^[0-9]{1,4}$ ]] || die "Expected minutes or off, e.g.: $SELF timer 15"
 	arg=$((10#$arg))
-	if [ "$arg" -ge 5 ] && [ "$arg" -lt 60 ] && [ $((60 % arg)) -eq 0 ]; then
+	if [ "$arg" -ge 1 ] && [ "$arg" -lt 60 ] && [ $((60 % arg)) -eq 0 ]; then
 		expr="*/$arg * * * *"
 	elif [ "$arg" -eq 60 ]; then
 		expr="7 * * * *"
 	elif [ "$arg" -gt 60 ] && [ "$arg" -le 1440 ] && [ $((arg % 60)) -eq 0 ] && [ $((24 % (arg / 60))) -eq 0 ]; then
 		if [ "$arg" -eq 1440 ]; then expr="7 3 * * *"; else expr="7 */$((arg / 60)) * * *"; fi
 	else
-		die "Allowed values: 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440 minutes."
+		die "Allowed values: 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440 minutes."
 	fi
 	[ "$(role_get)" = "standby" ] || die "A schedule only makes sense on a standby server (the role now is: $(role_get))."
 	case "$SELF" in
@@ -1578,6 +1747,10 @@ do_timer() {
 	} > "$CRON_FILE" || die "Cannot write $CRON_FILE"
 	chmod 644 "$CRON_FILE"
 	ok "The schedule is on: every $arg min ($CRON_FILE)."
+	if [ "$arg" -lt 5 ] && [ "$DB_MIN_INTERVAL" = "0" ]; then
+		echo "  When copying this often every changed database is downloaded whole each time. If the databases are"
+		echo "  large, limit them in $CONF_FILE, e.g. DB_MIN_INTERVAL=\"5\" (databases - every 5 min at most)."
+	fi
 	echo "  Problems arrive by mail from cron to root; the status: $SELF status"
 }
 
@@ -1598,6 +1771,9 @@ cf_token_get() {
 		fi
 		IFS= read -r t < "$CF_TOKEN_FILE" || true
 		src="from the file $CF_TOKEN_FILE"
+	elif [ "$AUTO_MODE" = "yes" ]; then
+		warn "No Cloudflare token (the token file is not set or the token in it was rejected)."
+		return 1
 	else
 		echo "  A Cloudflare API token is needed with the permissions Zone -> DNS -> Edit and Zone -> Zone -> Read"
 		echo "  (dash.cloudflare.com -> My Profile -> API Tokens -> Create Token)."
@@ -1680,12 +1856,20 @@ cf_load_records() {
 	done
 	return 0
 }
-# the domains of this server (sites with their aliases, mail and DNS domains)
+# the domains on this server (sites with their aliases, mail and DNS domains);
+# if CF_USERS is not empty - only those of these accounts
 cf_local_domains() {
-	local f line d a ismail
-	local -a names=()
+	local f line d a ismail u
+	local -a names=() files=()
 	CF_LOCAL=() CF_LMAIL=()
-	for f in "$HESTIA"/data/users/*/web.conf "$HESTIA"/data/users/*/mail.conf "$HESTIA"/data/users/*/dns.conf; do
+	if [ "${#CF_USERS[@]}" -gt 0 ]; then
+		for u in "${CF_USERS[@]}"; do
+			files+=("$HESTIA/data/users/$u/web.conf" "$HESTIA/data/users/$u/mail.conf" "$HESTIA/data/users/$u/dns.conf")
+		done
+	else
+		files=("$HESTIA"/data/users/*/web.conf "$HESTIA"/data/users/*/mail.conf "$HESTIA"/data/users/*/dns.conf)
+	fi
+	for f in "${files[@]}"; do
 		[ -f "$f" ] || continue
 		ismail="no"
 		[ "${f##*/}" = "mail.conf" ] && ismail="yes"
@@ -1737,11 +1921,11 @@ cf_need_tools() {
 		}
 	done
 }
-# Replaces the address OLD with NEW in Cloudflare for the records of the domains of this server.
-# A change is made only after an explicit "yes" to the question below.
-cf_switch() {
-	local old="$1" new="$2" i c content newc n=0 n_prox=0 n_dir=0 n_txt=0 n_ok=0 shown=0 zi body ufile
-	local -a pick=() pnew=() left=()
+# Reads the records from Cloudflare and works out which would change from OLD to NEW. Changes nothing.
+# Result: CFP_PICK (indexes into CF_R_*), CFP_NEW (the new content), CFP_LEFT (the names that stay).
+cf_plan() {
+	local old="$1" new="$2" i content newc
+	CFP_PICK=() CFP_NEW=() CFP_LEFT=()
 	cf_need_tools || return 1
 	if ! is_ipv4 "$old" || ! is_ipv4 "$new"; then
 		warn "Two valid addresses are needed (old: '$old', new: '$new')."
@@ -1770,23 +1954,35 @@ cf_switch() {
 		if [ "${CF_R_TYPE[$i]}" = "A" ]; then
 			[ "$content" = "$old" ] || continue
 			if cf_moves "${CF_R_NAME[$i]}"; then
-				pick+=("$i")
-				pnew+=("$new")
+				CFP_PICK+=("$i")
+				CFP_NEW+=("$new")
 			else
-				left+=("${CF_R_NAME[$i]}")
+				CFP_LEFT+=("${CF_R_NAME[$i]}")
 			fi
 		else
 			newc=$(replace_ip "$content" "$old" "$new")
 			[ "$newc" != "$content" ] || continue
 			if cf_txt_local "${CF_R_NAME[$i]}"; then
-				pick+=("$i")
-				pnew+=("$newc")
+				CFP_PICK+=("$i")
+				CFP_NEW+=("$newc")
 			else
-				left+=("${CF_R_NAME[$i]} (TXT)")
+				CFP_LEFT+=("${CF_R_NAME[$i]} (TXT)")
 			fi
 		fi
 	done
+	return 0
+}
+# Replaces the address OLD with NEW in Cloudflare for the records of the domains of this server.
+# A change starts only after an explicit "yes" to the question below. The only exception
+# is automatic takeover (AUTO_MODE) - it is turned on explicitly with "auto on", also after a question,
+# and applies only to the pair of addresses confirmed at that time.
+cf_switch() {
+	local old="$1" new="$2" i c n=0 n_prox=0 n_dir=0 n_txt=0 n_ok=0 shown=0 zi body ufile
+	CF_N_OK=0 CF_N_ALL=0
+	cf_plan "$old" "$new" || return 1
+	local -a pick=("${CFP_PICK[@]}") pnew=("${CFP_NEW[@]}") left=("${CFP_LEFT[@]}")
 	n="${#pick[@]}"
+	CF_N_ALL="$n"
 	echo
 	if [ "$n" -eq 0 ]; then
 		echo "  There are no records in Cloudflare pointing to $old for the domains of this server - nothing was changed."
@@ -1812,15 +2008,23 @@ cf_switch() {
 	if [ "${#left[@]}" -gt 0 ]; then
 		echo "  Staying on $old (not domains of this server): ${left[*]:0:12}$([ "${#left[@]}" -gt 12 ] && echo " ...")"
 	fi
-	if ! ask_yn "Change these $n records in Cloudflare?" n; then
+	if [ "$AUTO_MODE" = "yes" ]; then
+		# checked once; on a retry only the records that were not changed are left
+		if [ "$AUTO_CONFIRMED" != "yes" ] && ! cf_probe_confirmed; then
+			warn "The sites Cloudflare reported an error for are not records pointing to $old - not changing anything."
+			return 1
+		fi
+		AUTO_CONFIRMED="yes"
+		log "cloudflare: automatic change $old -> $new ($n records), turned on with \"auto on\""
+	elif ! ask_yn "Change these $n records in Cloudflare?" n; then
 		echo "  Declined - nothing was changed in Cloudflare."
 		log "cloudflare: the change $old -> $new was declined ($n records)"
 		return 0
 	fi
-	ufile="$STATE_DIR/cloudflare-$(date +%Y%m%d-%H%M%S).log"
+	ufile="${CF_UFILE:-$STATE_DIR/cloudflare-$(date +%Y%m%d-%H%M%S).log}"
 	(
 		umask 077
-		: > "$ufile"
+		: >> "$ufile"
 	) 2> /dev/null || {
 		warn "Cannot write $ufile - without it the change could not be reverted. Nothing was changed."
 		return 1
@@ -1844,6 +2048,7 @@ cf_switch() {
 		fi
 	done
 	[ -s "$ufile" ] || rm -f "$ufile"
+	CF_N_OK="$n_ok"
 	if [ "$n_ok" -eq "$n" ]; then
 		ok "Changed $n_ok records: $old -> $new"
 	else
@@ -1910,11 +2115,1627 @@ do_cf_undo() {
 	cf_undo
 }
 
+#----------------------- Accounts and the picker menu ---------------------------
+# An account taken over here separately works on this server and is not copied from the other one. The rest are copies.
+is_taken() { [ -f "$STATE_DIR/taken/$1" ]; }
+taken_users() {
+	local f
+	for f in "$STATE_DIR"/taken/*; do
+		[ -f "$f" ] && printf '%s\n' "${f##*/}"
+	done
+	return 0
+}
+taken_since() {
+	local t
+	t=$(cat "$STATE_DIR/taken/$1" 2> /dev/null)
+	if [[ "$t" =~ ^[0-9]+$ ]]; then date -d "@$t" '+%F %H:%M'; else printf '?'; fi
+}
+# the accounts that have a good copy here
+copied_users() {
+	local f u
+	for f in "$STATE_DIR"/status/*.ok; do
+		[ -f "$f" ] || continue
+		u="${f##*/}"
+		u="${u%.ok}"
+		[ -d "$HESTIA/data/users/$u" ] && printf '%s\n' "$u"
+	done
+	return 0
+}
+user_label() {
+	local u="$1" t
+	if is_taken "$u"; then
+		printf '%s  (taken over here at %s)' "$u" "$(taken_since "$u")"
+	elif [ -r "$STATE_DIR/status/$u.ok" ]; then
+		t=$(cat "$STATE_DIR/status/$u.ok")
+		[[ "$t" =~ ^[0-9]+$ ]] || t=0
+		printf '%s  (copy from %s)' "$u" "$(ago $(($(date +%s) - t)))"
+	else
+		printf '%s' "$u"
+	fi
+}
+# Picker menu for accounts: pick_users "title" account... -> the chosen ones are in PICKED.
+# Returns 1 on cancel (empty answer).
+pick_users() {
+	local title="$1" ans tok="" i a b good
+	shift
+	local -a all=("$@") toks=()
+	local -A seen=()
+	PICKED=()
+	[ "${#all[@]}" -gt 0 ] || return 1
+	echo "  $title"
+	for i in "${!all[@]}"; do
+		printf '   %2d) %s\n' "$((i + 1))" "$(user_label "${all[$i]}")"
+	done
+	while :; do
+		read -r -p "  Choice - numbers or names separated by spaces, 2-5 for a range, a = all, empty = cancel: " ans || exit 1
+		ans="${ans//,/ }"
+		[ -n "${ans// /}" ] || return 1
+		PICKED=() seen=() good="yes"
+		read -ra toks <<< "$ans"
+		for tok in "${toks[@]}"; do
+			# an exact account name wins - there may be an account called "all" or one made of digits only
+			a=0 b=0
+			for i in "${!all[@]}"; do
+				if [ "${all[$i]}" = "$tok" ]; then a=$((i + 1)) b=$((i + 1)); fi
+			done
+			if [ "$a" -gt 0 ]; then
+				:
+			elif [[ "$tok" =~ ^(a|all)$ ]]; then
+				a=1 b="${#all[@]}"
+			elif [[ "$tok" =~ ^([0-9]{1,4})-([0-9]{1,4})$ ]]; then
+				a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]}))
+			elif [[ "$tok" =~ ^[0-9]{1,4}$ ]]; then
+				a=$((10#$tok)) b=$((10#$tok))
+			fi
+			if [ "$a" -lt 1 ] || [ "$b" -gt "${#all[@]}" ] || [ "$a" -gt "$b" ]; then
+				good="no"
+				break
+			fi
+			for ((i = a; i <= b; i++)); do
+				[ -n "${seen[${all[$((i - 1))]}]:-}" ] && continue
+				seen[${all[$((i - 1))]}]=1
+				PICKED+=("${all[$((i - 1))]}")
+			done
+		done
+		[ "$good" = "yes" ] && [ "${#PICKED[@]}" -gt 0 ] && return 0
+		echo "  Did not understand '$tok' - the numbers go from 1 to ${#all[@]}."
+	done
+}
+# Asks for the scope: the whole server or chosen accounts. The result is in SCOPE (all or users)
+# and PICKED. Returns 1 on cancel.
+ask_scope() {
+	local q="$1" ans
+	shift
+	SCOPE="all" PICKED=()
+	echo "  $q"
+	echo "   1) The whole server (all accounts)"
+	echo "   2) Only chosen accounts"
+	echo "   0) Cancel"
+	while :; do
+		read -r -p "  Choice [1]: " ans || exit 1
+		case "${ans:-1}" in
+			1) return 0 ;;
+			2)
+				pick_users "Accounts:" "$@" || return 1
+				SCOPE="users"
+				return 0
+				;;
+			0) return 1 ;;
+		esac
+	done
+}
+# The account becomes a copy again: its cron jobs here stop, and its settings and databases are
+# applied afresh on the next copy.
+user_to_standby() {
+	local u="$1" f="$HESTIA/data/users/$1/cron.conf" x
+	rm -f "$STATE_DIR/taken/$u"
+	if [ -f "$f" ]; then
+		sed -i "s/ SUSPENDED='no'/ SUSPENDED='yes'/" "$f" && hrun v-rebuild-cron-jobs "$u"
+	fi
+	rm -f "$STATE_DIR/digest/$u" "$STATE_DIR/failed/$u" "$STATE_DIR/partial/$u"
+	for x in "$STATE_DIR/db/$u"/*.sha "$STATE_DIR/db/$u"/*.fp "$STATE_DIR/db/$u"/*.rts "$STATE_DIR/db/$u"/*.full "$STATE_DIR/db/$u"/*.time; do
+		[ -f "$x" ] && rm -f "$x"
+	done
+	grep -qxF -- "$u" "$STATE_DIR/adopted" 2> /dev/null || printf '%s\n' "$u" >> "$STATE_DIR/adopted"
+	return 0
+}
+
+#--------------------------- Automatic takeover --------------------------------
+# It is off until you turn it on with "auto on". Then cron runs "watch" every minute.
+# The live server counts as down only if it does not answer from three sides at once:
+# its SSH port, its web ports and Cloudflare (errors 521/522/523 for its sites).
+# This way a broken link between the two servers alone does not lead to a takeover.
+
+tcp_open() { timeout 8 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2> /dev/null; }
+
+# Fetches the page of SITE[/path]: the headers go to $3, the body to $4. Mode ($1):
+#   cf     through Cloudflare, the way visitors see it
+#   local  straight from this server - the same name, but to its own addresses
+# Returns curl's exit code.
+probe_fetch() {
+	local mode="$1" spec="$2" hdr="$3" body="$4" host path rc=7 ip
+	local -a args=()
+	host="${spec%%/*}"
+	path="/"
+	[[ "$spec" == */* ]] && path="/${spec#*/}"
+	path+="?hsb=$RANDOM$RANDOM"
+	: > "$hdr"
+	: > "$body"
+	args=(-s -o "$body" -D "$hdr" --compressed --max-filesize 3000000 --connect-timeout 10 -A "Mozilla/5.0 (compatible; hestia-standby)")
+	if [ "$mode" = "local" ]; then
+		args+=(--max-time 30)
+		if [ -n "$AUTO_LOCAL_BASE" ]; then
+			curl "${args[@]}" -H "Host: $host" "$AUTO_LOCAL_BASE$path" 2> /dev/null
+			return $?
+		fi
+		# straight to this server: through a proxy set in the environment (https_proxy) the request would go elsewhere
+		args+=(--noproxy "$host")
+		for ip in "${!L_IPNAT[@]}"; do
+			curl "${args[@]}" -k --resolve "$host:443:$ip" "https://$host$path" 2> /dev/null
+			rc=$?
+			# once there is an answer it counts - even if the body was cut off or is larger than allowed
+			if [ "$rc" -eq 0 ] || grep -q '^HTTP/' "$hdr"; then return "$rc"; fi
+			# no HTTPS on this address - HTTP is tried too
+			curl "${args[@]}" --resolve "$host:80:$ip" "http://$host$path" 2> /dev/null
+			rc=$?
+			if [ "$rc" -eq 0 ] || grep -q '^HTTP/' "$hdr"; then return "$rc"; fi
+		done
+		return "$rc"
+	fi
+	# a 522 arrives only after about 20 seconds, and a 524 (the server is silent) after about 100
+	args+=(--max-time 110)
+	if [ -n "$AUTO_PROBE_BASE" ]; then
+		curl "${args[@]}" -H "Host: $host" "$AUTO_PROBE_BASE$path" 2> /dev/null
+		return $?
+	fi
+	curl "${args[@]}" "https://$host$path" 2> /dev/null
+	rc=$?
+	# if the local DNS does not lead to Cloudflare (e.g. bind on this server), the address is asked from Cloudflare itself
+	if [ "$rc" -ne 28 ] && ! grep -qi '^cf-ray:' "$hdr"; then
+		: > "$hdr"
+		: > "$body"
+		curl "${args[@]}" --doh-url https://1.1.1.1/dns-query "https://$host$path" 2> /dev/null
+		rc=$?
+	fi
+	return "$rc"
+}
+# Judges the answer and prints "verdict code":
+#   up       the page came from the server itself (and the expected text is in it)
+#   changed  it came, but the expected text is missing - the page has been changed
+#   down     Cloudflare reports that it cannot reach the server (521, 522, 523)
+#   error    the server answers with an error (5xx) or Cloudflare gets no usable answer from it (520, 524-526)
+#   unknown  cannot tell: no answer, the answer did not come through Cloudflare, Cloudflare itself
+#            answered (bot check, cache, redirect, an error of its own) or the code is a different one
+probe_class() {
+	local mode="$1" hdr="$2" body="$3" expect="$4" h code cache
+	h=$(tr -d '\r' < "$hdr" 2> /dev/null)
+	# the last status line - a proxy answer or "100 Continue" may come before it
+	code=$(sed -n 's/^HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' <<< "$h" | tail -n1)
+	if [ -z "$code" ]; then
+		echo "unknown 000"
+		return 0
+	fi
+	if [ "$mode" = "cf" ]; then
+		if ! grep -qi '^cf-ray:' <<< "$h"; then
+			echo "unknown $code"
+			return 0
+		fi
+		case "$code" in
+			521 | 522 | 523)
+				echo "down $code"
+				return 0
+				;;
+			520 | 524 | 525 | 526)
+				echo "error $code"
+				return 0
+				;;
+			527 | 528 | 529 | 530)
+				echo "unknown $code"
+				return 0
+				;;
+		esac
+		if [[ "$code" =~ ^5[0-9][0-9]$ ]]; then
+			# an error page written by Cloudflare itself: 502 and 504 still mean that the server does not answer
+			# properly; the others are its own errors and say nothing about the server
+			if grep -qi '^cf-error-type:' <<< "$h"; then
+				case "$code" in
+					502 | 504) echo "error $code" ;;
+					*) echo "unknown $code" ;;
+				esac
+				return 0
+			fi
+			if [[ "$code" =~ ^(500|503)$ ]] && grep -qiE 'cloudflare-nginx|cf-error-details|Cloudflare Ray ID' "$body" 2> /dev/null; then
+				echo "unknown $code"
+				return 0
+			fi
+			echo "error $code"
+			return 0
+		fi
+		cache=$(sed -n 's/^[Cc][Ff]-[Cc]ache-[Ss]tatus: *//p' <<< "$h" | tail -n1)
+		if grep -qi '^cf-mitigated:' <<< "$h" || [[ "${cache^^}" =~ ^(HIT|STALE|UPDATING)$ ]]; then
+			echo "unknown $code"
+			return 0
+		fi
+	elif [[ "$code" =~ ^5[0-9][0-9]$ ]]; then
+		echo "error $code"
+		return 0
+	fi
+	if ! [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+		echo "unknown $code"
+		return 0
+	fi
+	if [ -n "$expect" ] && ! LC_ALL=C grep -qF -- "$expect" "$body" 2> /dev/null; then
+		echo "changed $code"
+		return 0
+	fi
+	echo "up $code"
+}
+# If the page did not arrive whole (cut off or over the allowed size), a missing text does not mean it was changed.
+probe_cut() {
+	local res code
+	read -r res code
+	if [ "$res" = "changed" ] && [ "$1" -ne 0 ]; then res="unknown"; fi
+	echo "$res $code"
+}
+# cf_probe SITE [expected text] - the way visitors see it; local_probe - from this server
+cf_probe() {
+	local f="$TMPD/pf.$BASHPID" rc
+	probe_fetch cf "$1" "$f.h" "$f.b" > /dev/null
+	rc=$?
+	probe_class cf "$f.h" "$f.b" "${2:-}" | probe_cut "$rc"
+	rm -f "$f.h" "$f.b"
+}
+local_probe() {
+	local f="$TMPD/pl.$BASHPID" rc
+	probe_fetch local "$1" "$f.h" "$f.b" > /dev/null
+	rc=$?
+	probe_class local "$f.h" "$f.b" "${2:-}" | probe_cut "$rc"
+	rm -f "$f.h" "$f.b"
+}
+# the page title - a handy text to watch: it usually disappears when a page is replaced
+page_title() {
+	local t
+	t=$(LC_ALL=C tr '\r\n\t' '   ' < "$1" 2> /dev/null \
+		| LC_ALL=C sed -n '/<title/I{ s/<\/title>.*//I; s/.*<title[^>]*>//I; s/^ *//; s/ *$//; p }' | head -c 600)
+	# at most 80 characters (not bytes - so that a letter is not cut in half)
+	t=$(
+		LC_ALL=C.UTF-8
+		printf '%s' "${t:0:80}"
+	)
+	# if the title spans several lines it cannot be searched for in the page like this - then no suggestion
+	if [ -n "$t" ] && LC_ALL=C grep -qF -- "$t" "$1" 2> /dev/null; then printf '%s' "$t"; fi
+	return 0
+}
+# on how many sites the content is watched
+expect_count() {
+	local n=0
+	[ -s "$STATE_DIR/auto-expect" ] && n=$(grep -c . "$STATE_DIR/auto-expect")
+	printf '%s' "$n"
+}
+# the text that must be present on the page of this site (empty = not watched)
+expect_for() {
+	local x
+	[ -r "$STATE_DIR/auto-expect" ] || return 0
+	x=$(awk -F'\t' -v s="$1" '$1 == s { print $2; exit }' "$STATE_DIR/auto-expect")
+	[ -n "$x" ] && printf '%s' "$x" | base64 -d 2> /dev/null
+	return 0
+}
+
+# Does the live server answer. The checks run at the same time. The verdict is in H_VERDICT:
+#   up        it answers - at least one of the watched sites comes through Cloudflare as it should
+#   down      neither the SSH port nor the web ports answer, and Cloudflare cannot reach it either
+#   degraded  the server is alive but its sites do not work (Cloudflare cannot reach them or they return an error)
+#   changed   the page of a watched site has been changed - the expected text is missing
+#   unknown   not visible from here and Cloudflare says nothing - this server may be the one without network
+health_check() {
+	local d p i=0 j res code n_up=0 n_down=0 n_err=0 n_chg=0
+	local -a ports=() probes=() names=()
+	H_SSH="no" H_WEB="no" H_CF="" H_BAD="" H_CHG="" H_VERDICT="unknown"
+	tmp_dir
+	rm -f "$TMPD"/hc.*
+	IFS=' ' read -ra ports <<< "$AUTO_WEB_PORTS"
+	IFS=' ' read -ra probes <<< "$AUTO_PROBES"
+	(tcp_open "$SRC_HOST" "$SRC_PORT" && : > "$TMPD/hc.ssh") &
+	for p in ${ports[@]+"${ports[@]}"}; do
+		[[ "$p" =~ ^[0-9]{1,5}$ ]] || continue
+		(tcp_open "${SRC_PUBLIC_IP:-$SRC_HOST}" "$p" && : > "$TMPD/hc.web") &
+	done
+	for d in ${probes[@]+"${probes[@]}"}; do
+		[[ "$d" =~ $RE_PROBE ]] || continue
+		names+=("$d")
+		(cf_probe "$d" "$(expect_for "$d")" > "$TMPD/hc.p$i") &
+		i=$((i + 1))
+	done
+	wait
+	[ -e "$TMPD/hc.ssh" ] && H_SSH="yes"
+	[ -e "$TMPD/hc.web" ] && H_WEB="yes"
+	for j in "${!names[@]}"; do
+		res="unknown" code="000"
+		[ -s "$TMPD/hc.p$j" ] && read -r res code < "$TMPD/hc.p$j"
+		case "$res" in
+			up) n_up=$((n_up + 1)) ;;
+			down)
+				n_down=$((n_down + 1))
+				H_BAD+=" ${names[$j]}"
+				;;
+			error)
+				n_err=$((n_err + 1))
+				H_BAD+=" ${names[$j]}"
+				;;
+			changed)
+				n_chg=$((n_chg + 1))
+				H_BAD+=" ${names[$j]}"
+				H_CHG+=" ${names[$j]}"
+				code="changed"
+				;;
+		esac
+		H_CF+=" ${names[$j]}=$code"
+	done
+	if [ "$n_chg" -gt 0 ]; then
+		H_VERDICT="changed"
+	elif [ "$n_up" -gt 0 ]; then
+		H_VERDICT="up"
+	elif [ "$n_down" -gt 0 ] && [ "$n_err" -eq 0 ] && [ "$H_SSH" = "no" ] && [ "$H_WEB" = "no" ]; then
+		H_VERDICT="down"
+	elif [ "$n_down" -gt 0 ] || [ "$n_err" -gt 0 ]; then
+		H_VERDICT="degraded"
+	elif [ "$H_SSH" = "yes" ] || [ "$H_WEB" = "yes" ]; then
+		H_VERDICT="up"
+	fi
+	return 0
+}
+
+# For automatic takeover: at least one of the sites the check found a problem with
+# must really be a record pointing to the old address - otherwise the problem is not on this server.
+cf_probe_confirmed() {
+	local d h i c
+	for d in $H_BAD; do
+		h=$(to_idn "${d%%/*}")
+		for i in "${!CFP_PICK[@]}"; do
+			c="${CFP_PICK[$i]}"
+			[ "${CF_R_TYPE[$c]}" = "A" ] && [ "${CF_R_PROX[$c]}" = "true" ] && [ "$(to_idn "${CF_R_NAME[$c]}")" = "$h" ] && return 0
+		done
+	done
+	return 1
+}
+
+# The load of the live server when it is alive: "load cores connections-to-the-web-ports".
+# Empty if it cannot be read. The connection is opened beforehand (not from here - this function is
+# called in a subshell and a connection opened in it would be left hanging).
+remote_load() {
+	if [ -n "$R_LOADCMD" ]; then
+		bash -c "$R_LOADCMD" 2> /dev/null
+		return 0
+	fi
+	[ "$MASTER_UP" = "yes" ] || return 0
+	# shellcheck disable=SC2016
+	timeout 25 ssh "${SSH_OPTS[@]}" "$SRC_USER@$SRC_HOST" \
+		'echo "$(cut -d" " -f1 /proc/loadavg) $(nproc) $(ss -Hnt state established "( sport = :80 or sport = :443 )" 2> /dev/null | wc -l)"' 2> /dev/null < /dev/null | tail -n1
+	return 0
+}
+# Is the live server overloaded: a load of at least AUTO_LOAD_FACTOR times the cores (and at least 8) or at least
+# AUTO_MAX_CONNS open connections to its web ports. The numbers stay in OVL_*; within one check
+# it is read only once.
+overload_now() {
+	local load cores conns
+	if [ -n "$OVL_STATE" ]; then
+		[ "$OVL_STATE" = "yes" ]
+		return
+	fi
+	OVL_STATE="no"
+	[ -n "$R_LOADCMD" ] || ssh_open
+	read -r load cores conns <<< "$(remote_load)"
+	load="${load%%.*}"
+	if ! [[ "$load" =~ ^[0-9]+$ ]] || ! [[ "$cores" =~ ^[0-9]+$ ]] || ! [[ "$conns" =~ ^[0-9]+$ ]]; then return 1; fi
+	OVL_LOAD="$load" OVL_CORES="$cores" OVL_CONNS="$conns"
+	log "watch: load on $SRC_HOST: $load with $cores cores, $conns connections to the web ports"
+	if { [ "$load" -ge $((cores * AUTO_LOAD_FACTOR)) ] && [ "$load" -ge 8 ]; } || [ "$conns" -ge "$AUTO_MAX_CONNS" ]; then
+		OVL_STATE="yes"
+		return 0
+	fi
+	return 1
+}
+# Before taking over by itself: does it make sense. On refusal the reason is left in PRE_REASON.
+auto_precheck() {
+	local cls="$1" d res code n_ok=0 bad=""
+	local -a probes=()
+	PRE_REASON="" PRE_OK=0 PRE_ALL=0
+	IFS=' ' read -ra probes <<< "$AUTO_PROBES"
+	# 1) the watched sites must work on this server - otherwise the takeover does not help
+	for d in ${probes[@]+"${probes[@]}"}; do
+		[[ "$d" =~ $RE_PROBE ]] || continue
+		read -r res code < <(local_probe "$d" "$(expect_for "$d")")
+		PRE_ALL=$((PRE_ALL + 1))
+		if [ "$res" = "up" ]; then
+			n_ok=$((n_ok + 1))
+		else
+			bad+=" $d=$res/$code"
+		fi
+	done
+	PRE_OK="$n_ok"
+	log "watch: $n_ok of the watched sites work on this server; not working:${bad:- -}"
+	if [ "$cls" = "down" ]; then
+		if [ "$n_ok" -eq 0 ]; then
+			PRE_REASON="the watched sites do not work on this server either ($bad ) - a takeover will not help"
+			return 1
+		fi
+	else
+		for d in $H_BAD; do
+			if [[ "$bad" == *" $d="* ]]; then
+				if [ "$cls" = "changed" ]; then
+					PRE_REASON="the page is not what it should be in the copy here either ($bad ) - the change has already been copied, a restore from backup is needed"
+				else
+					PRE_REASON="the same sites do not work on this server either ($bad ) - the error is in the copy here too, a takeover will not help"
+				fi
+				return 1
+			fi
+		done
+	fi
+	# 2) a live but overloaded server (e.g. a DDoS through Cloudflare): a takeover would move the load here
+	if [ "$cls" = "degraded" ] && [ "$H_SSH" = "yes" ] && overload_now; then
+		PRE_REASON="the server is alive but overloaded (load $OVL_LOAD with $OVL_CORES cores, $OVL_CONNS connections to the web ports) - this looks like an overload or a DDoS, and a takeover would move the same traffic here. If it is an attack through Cloudflare, turn on Under Attack mode there: $SELF attack on"
+		return 1
+	fi
+	return 0
+}
+
+#--------------------------- Under Attack in Cloudflare -------------------------
+# "I'm Under Attack" mode stops an attack that comes through Cloudflare right there: every visitor
+# passes a check in the browser. It is turned on for the zones that have a record through Cloudflare to the live
+# server; the previous setting is remembered so that "attack off" can put it back.
+
+# was this confirmed too when turning it on ("auto on"): armed_has error | change | attack
+armed_has() { [[ " $(sed -n 's/^on=//p' "$STATE_DIR/auto-armed" 2> /dev/null) " == *" $1 "* ]]; }
+# The zones it applies to: their indexes (into CF_ZONE_*) stay in UAM_Z. Returns 1 on failure.
+uam_zones() {
+	local i content
+	local -A seen=()
+	UAM_Z=()
+	cf_need_tools || return 1
+	if ! is_ipv4 "$SRC_PUBLIC_IP"; then
+		warn "The public address of the live server is not set - run: $SELF setup"
+		return 1
+	fi
+	cf_token_get || return 1
+	step "Reading the zones and the records from Cloudflare"
+	if ! cf_load_zones; then
+		warn "Cloudflare refused: $CF_ERR"
+		CF_TOKEN=""
+		CF_ASK="yes"
+		return 1
+	fi
+	cf_load_records
+	CF_USERS=()
+	cf_local_domains
+	for i in "${!CF_R_ID[@]}"; do
+		[ "${CF_R_TYPE[$i]}" = "A" ] && [ "${CF_R_PROX[$i]}" = "true" ] || continue
+		content=$(printf '%s' "${CF_R_C64[$i]}" | base64 -d 2> /dev/null)
+		[ "$content" = "$SRC_PUBLIC_IP" ] || continue
+		cf_moves "${CF_R_NAME[$i]}" || continue
+		[ -n "${seen[${CF_R_ZONE[$i]}]:-}" ] && continue
+		seen[${CF_R_ZONE[$i]}]=1
+		UAM_Z+=("${CF_R_ZONE[$i]}")
+	done
+	return 0
+}
+# Turns on Under Attack for the zones in UAM_Z and remembers their previous setting. UAM_N holds for how many
+# zones it was turned on now, UAM_NAMES their names. Returns 1 if it was not turned on for any and was not
+# on anywhere; the reason is in UAM_ERR.
+uam_on() {
+	local zi prev have=0 t id rest f="$STATE_DIR/under-attack"
+	UAM_N=0 UAM_NAMES="" UAM_ERR=""
+	if [ "${#UAM_Z[@]}" -eq 0 ]; then
+		UAM_ERR="there are no zones with records through Cloudflare to $SRC_PUBLIC_IP"
+		return 1
+	fi
+	: > "$TMPD/uam.new"
+	for zi in "${UAM_Z[@]}"; do
+		if ! cf_api GET "/zones/${CF_ZONE_ID[$zi]}/settings/security_level"; then
+			UAM_ERR="${CF_ZONE_NAME[$zi]}: $CF_ERR"
+			log "under-attack: cannot read the setting of ${CF_ZONE_NAME[$zi]}: $CF_ERR"
+			continue
+		fi
+		prev=$(jq -r '.result.value // empty' "$TMPD/cf.json" 2> /dev/null)
+		if [ "$prev" = "under_attack" ]; then
+			have=$((have + 1))
+			continue
+		fi
+		if ! [[ "$prev" =~ ^[a-z_]{1,40}$ ]]; then
+			UAM_ERR="${CF_ZONE_NAME[$zi]}: unexpected answer"
+			continue
+		fi
+		if cf_api PATCH "/zones/${CF_ZONE_ID[$zi]}/settings/security_level" '{"value":"under_attack"}'; then
+			printf 'z\t%s\t%s\t%s\n' "${CF_ZONE_ID[$zi]}" "${CF_ZONE_NAME[$zi]}" "$prev" >> "$TMPD/uam.new"
+			UAM_N=$((UAM_N + 1))
+			UAM_NAMES+=" ${CF_ZONE_NAME[$zi]}"
+			log "under-attack: turned on for ${CF_ZONE_NAME[$zi]} (was $prev)"
+		else
+			UAM_ERR="${CF_ZONE_NAME[$zi]}: $CF_ERR"
+			log "under-attack: could not turn it on for ${CF_ZONE_NAME[$zi]}: $CF_ERR"
+		fi
+	done
+	if [ "$UAM_N" -eq 0 ]; then
+		if [ "$have" -gt 0 ] && [ -z "$UAM_ERR" ]; then return 0; fi
+		[ -n "$UAM_ERR" ] || UAM_ERR="there is no zone to turn it on for"
+		return 1
+	fi
+	# if it was already turned on from here, the time and what was remembered stay, and the new zones are added
+	if [ ! -f "$f" ]; then
+		t=$(date +%s)
+		(
+			umask 077
+			printf 'time=%s\nremind=%s\ncheck=%s\n' "$t" "$t" "$t" > "$f"
+		)
+	fi
+	# a zone that was already remembered is written anew, not a second time: what counts is the setting from before
+	# this turn-on (in the meantime it may have been changed by hand in Cloudflare)
+	while IFS=$'\t' read -r _ id rest; do
+		awk -F'\t' -v id="$id" '!($1 == "z" && $2 == id)' "$f" > "$TMPD/uam.old"
+		cat "$TMPD/uam.old" > "$f"
+		printf 'z\t%s\t%s\n' "$id" "$rest" >> "$f"
+	done < "$TMPD/uam.new"
+	return 0
+}
+# Puts back the previous setting of the zones for which Under Attack was turned on from here. UAM_N - for how many,
+# UAM_SKIP - how many had already been changed in Cloudflare and were left alone. Returns 1 if it did not
+# work for some zone; that one stays remembered.
+uam_off() {
+	local id name prev cur bad=0 f="$STATE_DIR/under-attack"
+	UAM_N=0 UAM_SKIP=0 UAM_ERR=""
+	awk -F'\t' '$1 != "z"' "$f" > "$TMPD/uam.keep"
+	while IFS=$'\t' read -r _ id name prev; do
+		if ! [[ "$id" =~ ^[a-f0-9]{32}$ ]] || ! [[ "$prev" =~ ^[a-z_]{1,40}$ ]]; then continue; fi
+		# if it was changed by hand in Cloudflare in the meantime, that setting is not overwritten
+		cur=""
+		if cf_api GET "/zones/$id/settings/security_level"; then
+			cur=$(jq -r '.result.value // empty' "$TMPD/cf.json" 2> /dev/null)
+		fi
+		if [[ "$cur" =~ ^[a-z_]{1,40}$ ]] && [ "$cur" != "under_attack" ]; then
+			UAM_SKIP=$((UAM_SKIP + 1))
+			log "under-attack: for $name it was already changed in Cloudflare (now: $cur) - leaving it alone"
+			continue
+		fi
+		if cf_api PATCH "/zones/$id/settings/security_level" "{\"value\":\"$prev\"}"; then
+			UAM_N=$((UAM_N + 1))
+			log "under-attack: turned off for $name (put back: $prev)"
+		else
+			bad=$((bad + 1))
+			UAM_ERR="$name: $CF_ERR"
+			printf 'z\t%s\t%s\t%s\n' "$id" "$name" "$prev" >> "$TMPD/uam.keep"
+			log "under-attack: could not turn it off for $name: $CF_ERR"
+		fi
+	done < <(awk -F'\t' '$1 == "z"' "$f")
+	if [ "$bad" -eq 0 ]; then
+		rm -f "$f"
+		return 0
+	fi
+	cat "$TMPD/uam.keep" > "$f"
+	return 1
+}
+# Is it still on: a zone for which Under Attack was already turned off in Cloudflare itself is forgotten.
+# Returns 0 if none is left - then the marker is removed too. Changes nothing in Cloudflare.
+uam_check() {
+	local id name prev cur still=0 f="$STATE_DIR/under-attack"
+	if [ -z "$CF_TOKEN_FILE" ] || [ ! -r "$CF_TOKEN_FILE" ]; then return 1; fi
+	cf_need_tools > /dev/null 2>&1 || return 1
+	tmp_dir
+	AUTO_MODE="yes" CF_ASK="no" CF_TOKEN="" CF_TOKEN_ENV=""
+	if ! cf_token_get > /dev/null 2>&1; then
+		AUTO_MODE="no"
+		return 1
+	fi
+	awk -F'\t' '$1 != "z"' "$f" > "$TMPD/uam.keep"
+	while IFS=$'\t' read -r _ id name prev; do
+		[[ "$id" =~ ^[a-f0-9]{32}$ ]] || continue
+		cur=""
+		if cf_api GET "/zones/$id/settings/security_level"; then
+			cur=$(jq -r '.result.value // empty' "$TMPD/cf.json" 2> /dev/null)
+		fi
+		if [[ "$cur" =~ ^[a-z_]{1,40}$ ]] && [ "$cur" != "under_attack" ]; then
+			log "under-attack: for $name it is already off in Cloudflare (now: $cur) - forgetting it"
+			continue
+		fi
+		still=$((still + 1))
+		printf 'z\t%s\t%s\t%s\n' "$id" "$name" "$prev" >> "$TMPD/uam.keep"
+	done < <(awk -F'\t' '$1 == "z"' "$f")
+	AUTO_MODE="no" CF_TOKEN=""
+	if [ "$still" -eq 0 ]; then
+		rm -f "$f"
+		return 0
+	fi
+	cat "$TMPD/uam.keep" > "$f"
+	return 1
+}
+# Automatic, from the check: the live server is overloaded and this looks like a DDoS through Cloudflare.
+auto_uam() {
+	local first="$1" mins rc=0 part=""
+	mins=$((($(date +%s) - first) / 60))
+	if [ -z "$CF_TOKEN_FILE" ] || [ ! -r "$CF_TOKEN_FILE" ]; then
+		watch_note "uam-fail" "WARNING" "Overload on $SRC_HOST, but I could NOT turn on Under Attack" \
+			"The Cloudflare token file is missing (${CF_TOKEN_FILE:--}). Turn it on by hand in Cloudflare: Security -> Under Attack Mode."
+		return 0
+	fi
+	AUTO_MODE="yes" CF_ASK="no" CF_TOKEN="" CF_TOKEN_ENV=""
+	: > "$TMPD/uam.out"
+	uam_zones >> "$TMPD/uam.out" 2>&1 || rc=1
+	if [ "$rc" -eq 0 ]; then
+		uam_on >> "$TMPD/uam.out" 2>&1 || rc=1
+	else
+		UAM_ERR=$(grep -v '^ *$' "$TMPD/uam.out" | tail -n1 | sed 's/^[ !]*//')
+	fi
+	AUTO_MODE="no" CF_TOKEN=""
+	sed 's/^/under-attack: /' "$TMPD/uam.out" >> "$LOG_FILE"
+	if [ "$rc" -ne 0 ]; then
+		watch_note "uam-fail" "WARNING" "Overload on $SRC_HOST, but I could NOT turn on Under Attack" \
+			"$SRC_HOST is alive, but its sites have not worked for $mins min at a load of $OVL_LOAD with $OVL_CORES cores and $OVL_CONNS connections to the web ports. Under Attack was not turned on: $UAM_ERR. Turn it on by hand in Cloudflare: Security -> Under Attack Mode. Retrying every minute."
+		return 0
+	fi
+	if [ "$UAM_N" -eq 0 ]; then
+		watch_note "uam-have" "WARNING" "Overload on $SRC_HOST; Under Attack is already on" \
+			"$SRC_HOST is alive, but its sites have not worked for $mins min at a load of $OVL_LOAD with $OVL_CORES cores and $OVL_CONNS connections to the web ports. Under Attack is already on for its zones, so I am not changing anything."
+		return 0
+	fi
+	rm -f "$STATE_DIR/watch"
+	if [ -n "$UAM_ERR" ]; then part=" For another zone it did not work ($UAM_ERR) - run: $SELF attack on"; fi
+	notify_all "ATTACK" "Overload on $SRC_HOST - I turned on Under Attack in Cloudflare" \
+		"$SRC_HOST is alive, but its sites have not worked for $mins min, and the load is $OVL_LOAD with $OVL_CORES cores and $OVL_CONNS connections to the web ports - this looks like a DDoS. I turned on Under Attack for $UAM_N zones:$UAM_NAMES.$part Visitors pass a check in the browser; automated requests to the sites (API, payments, external cron) will not get through. While it is on I cannot see the sites through Cloudflare and there is no automatic takeover. When the attack stops: $SELF attack off (puts back the previous setting)."
+	return 0
+}
+# So that it does not collide with the check run by cron. Taken only after the question to the person, so that
+# the check is not held up while waiting for an answer.
+watch_lock() {
+	exec 8> "$STATE_DIR/watch.lock" || die "Cannot open $STATE_DIR/watch.lock"
+	flock -w 150 8 || die "The check run by cron is still going - try again in a minute."
+}
+# By hand: attack on | off, and without an argument - what the state is.
+do_attack() {
+	local what="${1:-}" zi t n f
+	config_load || die "No settings ($CONF_FILE) - run: $SELF setup"
+	config_check
+	state_init
+	f="$STATE_DIR/under-attack"
+	case "$what" in
+		"")
+			if [ -f "$f" ]; then
+				t=$(sed -n 's/^time=//p' "$f")
+				[[ "$t" =~ ^[0-9]+$ ]] || t=0
+				echo "  Under Attack was turned on from here at $(date -d "@$t" '+%F %H:%M') for:$(awk -F'\t' '$1 == "z" { printf " %s", $3 }' "$f")"
+			else
+				echo "  Under Attack has not been turned on from here."
+			fi
+			echo "  Commands: $SELF attack on | off"
+			return 0
+			;;
+		on | off) ;;
+		*) die "Expected: $SELF attack on | off" ;;
+	esac
+	[ -t 0 ] || die "This is done by hand, from a terminal - it asks for confirmation."
+	cf_need_tools || exit 1
+	local_facts
+	tmp_dir
+	if [ "$what" = "off" ]; then
+		if [ ! -f "$f" ]; then
+			echo "  Under Attack has not been turned on from here - there is nothing to put back. If it was turned on by hand, turn it off in Cloudflare."
+			return 0
+		fi
+		n=$(awk -F'\t' '$1 == "z"' "$f" | wc -l)
+		echo "  Under Attack was turned on from here for $n zones:$(awk -F'\t' '$1 == "z" { printf " %s", $3 }' "$f")"
+		echo "  I will put back the previous setting of each. If the attack is still going on, the sites will be overloaded again."
+		ask_yn "Turn off Under Attack for these $n zones?" n || {
+			echo "  Declined - nothing was changed."
+			return 0
+		}
+		watch_lock
+		if [ ! -f "$f" ]; then
+			echo "  In the meantime it was already marked as off - there is nothing to put back."
+			return 0
+		fi
+		cf_token_get || exit 1
+		if uam_off; then
+			ok "Under Attack is turned off for $UAM_N zones; automatic takeover can see the sites again."
+			if [ "$UAM_SKIP" -gt 0 ]; then echo "  For $UAM_SKIP zones the setting had already been changed in Cloudflare - I left it alone."; fi
+		else
+			err "It is turned off for $UAM_N zones, but not for all ($UAM_ERR). Run again: $SELF attack off"
+			return 1
+		fi
+		return 0
+	fi
+	[ "$(role_get)" = "standby" ] || die "This works from the standby server, while the records in Cloudflare point to the other one. Here, turn it on directly in Cloudflare."
+	uam_zones || exit 1
+	n="${#UAM_Z[@]}"
+	[ "$n" -gt 0 ] || die "There are no zones in Cloudflare with records through it to $SRC_PUBLIC_IP for the domains on this server."
+	echo "  Under Attack will be turned on for $n zones:"
+	for zi in "${UAM_Z[@]}"; do
+		echo "    ${CF_ZONE_NAME[$zi]}"
+	done
+	echo "  Every visitor will pass a check in the browser; automated requests to the sites (API, payments,"
+	echo "  external cron) will not get through. While it is on, automatic takeover cannot see the sites and is suspended."
+	ask_yn "Turn on Under Attack for these $n zones?" n || {
+		echo "  Declined - nothing was changed."
+		return 0
+	}
+	watch_lock
+	if uam_on; then
+		if [ "$UAM_N" -gt 0 ]; then
+			ok "Under Attack is turned on for $UAM_N zones. To turn it off: $SELF attack off"
+			if [ -n "$UAM_ERR" ]; then warn "For another zone it did not work: $UAM_ERR - run again: $SELF attack on"; fi
+		else
+			echo "  Under Attack was already on for these zones - nothing was changed."
+		fi
+	else
+		err "Under Attack was not turned on: $UAM_ERR. A token with the permission Zone -> Zone Settings -> Edit is needed."
+		return 1
+	fi
+	return 0
+}
+
+# Stops copying: the page of a watched site has been changed and the next copy would overwrite
+# the clean copy here. It is resumed only by hand, with "unfreeze".
+freeze_set() {
+	local sites="$1" t=0 when="?"
+	[ -f "$STATE_DIR/freeze" ] && return 0
+	printf 'time=%s\nsites=%s\n' "$(date +%s)" "$sites" > "$STATE_DIR/freeze"
+	[ -r "$STATE_DIR/last" ] && t=$(sed -n 's/^start=//p' "$STATE_DIR/last")
+	[[ "$t" =~ ^[0-9]+$ ]] || t=0
+	[ "$t" -gt 0 ] && when=$(date -d "@$t" '+%F %H:%M')
+	log "freeze: changed page on$sites - copying is stopped"
+	notify_all "WARNING" "Changed page on$sites - copying from $SRC_HOST is stopped" \
+		"The text I watch for is no longer on$sites - this may be a hack. Copying from there is stopped so that the copy here is not overwritten (it is from $when). If it is a hack: the copy here can take over - $SELF takeover. If the change is yours: $SELF unfreeze"
+}
+# Protects the clean copy: nothing is copied while copying is stopped or a watched page has been changed.
+sync_guard() {
+	local d x res code chg="" p
+	[ "$DRY" = "yes" ] && return 0
+	if [ ! -f "$STATE_DIR/freeze" ] && [ -s "$STATE_DIR/auto-expect" ]; then
+		p=$(cat "$STATE_DIR/auto-pause" 2> /dev/null)
+		if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$(date +%s)" -ge "$p" ]; then
+			tmp_dir
+			while IFS=$'\t' read -r d x; do
+				[[ "$d" =~ $RE_PROBE ]] || continue
+				read -r res code < <(cf_probe "$d" "$(printf '%s' "$x" | base64 -d 2> /dev/null)")
+				[ "$res" = "changed" ] && chg+=" $d"
+			done < "$STATE_DIR/auto-expect"
+			[ -n "$chg" ] && freeze_set "$chg"
+		fi
+	fi
+	[ -f "$STATE_DIR/freeze" ] || return 0
+	log "sync: refused - copying is stopped because of a changed page"
+	[ "$QUIET" = "yes" ] && return 1
+	err "Copying is stopped: the page on$(sed -n 's/^sites=//p' "$STATE_DIR/freeze") has been changed. The copy here is kept as it was. After you have checked what happened: $SELF unfreeze"
+	return 1
+}
+# Resumes copying that was stopped because of a changed page.
+do_unfreeze() {
+	local d x res code drop="" t
+	config_load || die "No settings ($CONF_FILE) - run: $SELF setup"
+	state_init
+	if [ ! -f "$STATE_DIR/freeze" ]; then
+		echo "  Copying is not stopped."
+		return 0
+	fi
+	[ -t 0 ] || die "This is done by hand, from a terminal - it asks for confirmation."
+	lock_take
+	local_facts
+	tmp_dir
+	t=$(sed -n 's/^time=//p' "$STATE_DIR/freeze")
+	[[ "$t" =~ ^[0-9]+$ ]] || t=0
+	echo "  Copying was stopped at $(date -d "@$t" '+%F %H:%M') because of a changed page on:$(sed -n 's/^sites=//p' "$STATE_DIR/freeze")"
+	echo "  If you resume it, the next copy will REPLACE the copy here with the current content from $SRC_HOST."
+	echo "  If that server is hacked, clean it first - otherwise the copy here becomes hacked too."
+	ask_yn "Are you sure the content on $SRC_HOST is all right?" n || {
+		echo "  Declined - copying stays stopped."
+		return 0
+	}
+	# a site whose page is still different is no longer watched - otherwise copying would stop again at once
+	if [ -s "$STATE_DIR/auto-expect" ]; then
+		: > "$TMPD/expect.keep"
+		while IFS=$'\t' read -r d x; do
+			[[ "$d" =~ $RE_PROBE ]] || continue
+			read -r res code < <(cf_probe "$d" "$(printf '%s' "$x" | base64 -d 2> /dev/null)")
+			if [ "$res" = "changed" ]; then
+				drop+=" $d"
+			else
+				printf '%s\t%s\n' "$d" "$x" >> "$TMPD/expect.keep"
+			fi
+		done < "$STATE_DIR/auto-expect"
+		cat "$TMPD/expect.keep" > "$STATE_DIR/auto-expect"
+	fi
+	rm -f "$STATE_DIR/freeze" "$STATE_DIR/watch"
+	log "unfreeze: copying is resumed; no longer watched:${drop:- -}"
+	ok "Copying is resumed."
+	if [ -n "$drop" ]; then
+		echo "  The page on$drop is still without the old text, so it is no longer watched."
+		echo "  Set the new text with: $SELF auto on"
+	fi
+	return 0
+}
+
+# How far the counting of failed checks has got
+ws_load() {
+	local f="$STATE_DIR/watch" v
+	WS_FIRST=0 WS_LAST=0 WS_DOWNS=0 WS_KIND="" WS_NOTED=""
+	[ -r "$f" ] || return 0
+	v=$(sed -n 's/^first=//p' "$f")
+	[[ "$v" =~ ^[0-9]+$ ]] && WS_FIRST="$v"
+	v=$(sed -n 's/^last=//p' "$f")
+	[[ "$v" =~ ^[0-9]+$ ]] && WS_LAST="$v"
+	v=$(sed -n 's/^downs=//p' "$f")
+	[[ "$v" =~ ^[0-9]+$ ]] && WS_DOWNS="$v"
+	v=$(sed -n 's/^kind=//p' "$f")
+	[[ "$v" =~ ^(down|degraded|changed)$ ]] && WS_KIND="$v"
+	v=$(sed -n 's/^noted=//p' "$f")
+	[[ "$v" =~ ^[a-z-]+$ ]] && WS_NOTED="$v"
+	return 0
+}
+ws_save() {
+	printf 'first=%s\nlast=%s\ndowns=%s\nkind=%s\nnoted=%s\n' "$WS_FIRST" "$WS_LAST" "$WS_DOWNS" "$WS_KIND" "$WS_NOTED" > "$STATE_DIR/watch"
+}
+
+# A notice everywhere possible: in the Hestia panel, by e-mail (NOTIFY_EMAIL), through your own
+# command (NOTIFY_CMD) and on the output - when run by cron that is the mail to root.
+# notify_all KIND "title" "text"; KIND is plain ASCII and goes into the subject of the mail.
+notify_all() {
+	local kind="$1" subj="$2" body="$3"
+	log "notice ($kind): $subj - $body"
+	notify_panel "$subj. $body"
+	if [ -n "$NOTIFY_EMAIL" ] && command -v sendmail > /dev/null 2>&1; then
+		printf 'To: %s\nSubject: [hestia-standby] %s on %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n%s\n\n%s\n' \
+			"$NOTIFY_EMAIL" "$kind" "$(hostname 2> /dev/null)" "$subj" "$body" | sendmail -t > /dev/null 2>&1 8>&- 9>&-
+	fi
+	if [ -n "$NOTIFY_CMD" ]; then
+		# without the open locks - if the command leaves something running, it must not hold them
+		timeout 60 bash -c "$NOTIFY_CMD" hestia-standby "$subj" "$body" >> "$LOG_FILE" 2>&1 < /dev/null 8>&- 9>&-
+	fi
+	printf '%s\n%s\n' "$subj" "$body"
+}
+# the same, but only once per reason while the outage lasts
+watch_note() {
+	[ "$WS_NOTED" = "$1" ] && return 0
+	WS_NOTED="$1"
+	ws_save
+	notify_all "$2" "$3" "$4"
+}
+
+# Starts the customers' cron jobs here (puts back the saved original from the live server):
+# only for the listed accounts, and without arguments - for all that have not been taken over separately.
+crons_resume() {
+	local f u n=0
+	for f in "$STATE_DIR"/orig/*/cron.conf; do
+		[ -f "$f" ] || continue
+		u="${f%/cron.conf}"
+		u="${u##*/}"
+		if [ $# -gt 0 ]; then
+			in_list "$u" "$*" || continue
+		elif is_taken "$u"; then
+			continue
+		fi
+		[ -d "$HESTIA/data/users/$u" ] || continue
+		# a suspended account stays suspended: Hestia does not look at that when it writes the crontab
+		if [ "$(conf_get "$HESTIA/data/users/$u/user.conf" SUSPENDED)" = "yes" ]; then
+			log "cron: the account $u is suspended - its jobs are not started"
+			continue
+		fi
+		cp -p "$f" "$HESTIA/data/users/$u/cron.conf" && hrun v-rebuild-cron-jobs "$u" && n=$((n + 1))
+	done
+	CRONS_RESUMED="$n"
+}
+
+cron_self_ok() {
+	case "$SELF" in
+		/tmp/* | /var/tmp/* | /dev/*) die "The script is in a temporary folder ($SELF) - move it e.g. to /usr/local/sbin and run again." ;;
+	esac
+	[[ "$SELF" =~ ^/[A-Za-z0-9._/+-]+$ ]] || die "The path to the script ($SELF) has a space or a special character and cron will not run it - move it e.g. to /usr/local/sbin."
+}
+
+# Turns automatic takeover off and removes everything that belongs to it (except the token file).
+auto_disarm() {
+	rm -f "$WATCH_CRON" "$STATE_DIR/watch" "$STATE_DIR/watch.last" "$STATE_DIR/auto-armed" "$STATE_DIR/auto-took" "$STATE_DIR/auto-pause" "$STATE_DIR/auto-expect"
+	[ "$AUTO_TAKEOVER" = "yes" ] || return 0
+	AUTO_TAKEOVER="no"
+	config_save
+}
+
+# The takeover itself, without questions. Called by "watch" once the threshold has passed.
+auto_takeover() {
+	local first="$1" cls="${2:-down}" t=0 old new reason="" mins rc try n_ok=0 n_all=0 a_old a_new a_users a_on on="down" u what tail why
+	local -a users=() fresh=()
+	local w
+	mins=$((($(date +%s) - first) / 60))
+	pick_dst_ip
+	old="$SRC_PUBLIC_IP"
+	new="${DST_PUBLIC_IP:-$L_DEF_IP}"
+	a_old=$(sed -n 's/^old=//p' "$STATE_DIR/auto-armed" 2> /dev/null)
+	a_new=$(sed -n 's/^new=//p' "$STATE_DIR/auto-armed" 2> /dev/null)
+	a_users=$(sed -n 's/^users=//p' "$STATE_DIR/auto-armed" 2> /dev/null)
+	a_on=$(sed -n 's/^on=//p' "$STATE_DIR/auto-armed" 2> /dev/null)
+	[ "$AUTO_ON_ERROR" = "yes" ] && on+=" error"
+	[ "$AUTO_ON_CHANGE" = "yes" ] && on+=" change"
+	[ "$AUTO_UAM" = "yes" ] && on+=" attack"
+	IFS=' ' read -ra users <<< "$AUTO_USERS"
+	[ -r "$STATE_DIR/last" ] && t=$(sed -n 's/^end=//p' "$STATE_DIR/last")
+	[[ "$t" =~ ^[0-9]+$ ]] || t=0
+	if ! is_ipv4 "$old" || ! is_ipv4 "$new" || is_private_ip "$new" || [ "$old" != "$a_old" ] || [ "$new" != "$a_new" ] || [ "$AUTO_USERS" != "$a_users" ] || [ "$on" != "${a_on:-down}" ]; then
+		reason="the settings are not the ones you confirmed when turning it on (addresses, accounts or takeover cases) - run again: $SELF auto on"
+	elif [ "$t" -eq 0 ]; then
+		reason="there is no full copy here yet"
+	elif [ $((first - t)) -gt $((AUTO_MAX_AGE_MIN * 60)) ]; then
+		reason="the copy here is too old - the last full run was at $(date -d "@$t" '+%F %H:%M') and the limit is $AUTO_MAX_AGE_MIN min"
+	elif [ -z "$CF_TOKEN_FILE" ] || [ ! -r "$CF_TOKEN_FILE" ]; then
+		reason="the Cloudflare token file is missing (${CF_TOKEN_FILE:--})"
+	elif ! auto_precheck "$cls"; then
+		reason="$PRE_REASON"
+	fi
+	case "$cls" in
+		degraded) why="The sites on $SRC_HOST have not worked for $mins min (${H_CF# }), while the server itself is alive" ;;
+		changed) why="The page on$H_CHG has been changed for $mins min (the expected text is missing)" ;;
+		*) why="$SRC_HOST has not answered for $mins min - neither SSH, nor web, nor through Cloudflare (${H_CF# })" ;;
+	esac
+	if [ -n "$reason" ]; then
+		watch_note "blocked" "WARNING" "A problem with $SRC_HOST, but I am NOT taking over automatically" \
+			"$why. No automatic takeover: $reason. If needed, by hand: $SELF takeover"
+		return 0
+	fi
+	exec 9> "$STATE_DIR/lock" || return 0
+	w=$(date +%s)
+	if ! flock -w 180 9; then
+		log "watch: the takeover is waiting for another run of the script"
+		return 0
+	fi
+	LOCKED="yes"
+	[ "$(role_get)" = "standby" ] || return 0
+	# while it was waiting it may have been turned off or paused, and the server may have come back
+	if [ ! -f "$STATE_DIR/auto-armed" ] || [ "$(file_num "$STATE_DIR/auto-pause")" -gt "$(date +%s)" ]; then
+		log "watch: turned off or paused in the meantime - no takeover"
+		return 0
+	fi
+	if [ $(($(date +%s) - w)) -ge "$AUTO_RECHECK_SEC" ]; then
+		health_check
+		if [ "$H_VERDICT" != "$cls" ]; then
+			log "watch: after the wait the state is different ($H_VERDICT) - no takeover"
+			return 0
+		fi
+	fi
+	AUTO_MODE="yes" AUTO_CONFIRMED="no" CF_TOKEN_ENV=""
+	CF_USERS=(${users[@]+"${users[@]}"})
+	CF_UFILE="$STATE_DIR/cloudflare-$(date +%Y%m%d-%H%M%S).log"
+	for try in 1 2 3; do
+		CF_ASK="no" CF_TOKEN=""
+		cf_switch "$old" "$new" > "$TMPD/cf.out" 2>&1
+		rc=$?
+		sed 's/^/cloudflare: /' "$TMPD/cf.out" >> "$LOG_FILE"
+		n_ok=$((n_ok + CF_N_OK))
+		[ "$try" -eq 1 ] && n_all="$CF_N_ALL"
+		# retried only for the remaining records; if nothing could be read - not until the next check
+		if [ "$rc" -ne 0 ] || [ "$CF_N_ALL" -eq 0 ] || [ "$CF_N_OK" -eq "$CF_N_ALL" ]; then break; fi
+		[ "$try" -lt 3 ] && sleep "$AUTO_RETRY_SLEEP"
+	done
+	AUTO_MODE="no" CF_UFILE="" CF_TOKEN=""
+	CF_USERS=()
+	if [ "$n_ok" -eq 0 ]; then
+		if [ "$rc" -eq 0 ] && [ "$n_all" -eq 0 ]; then
+			reason="there are no records in Cloudflare pointing to $old for the domains on this server"
+		else
+			reason="could not change the records in Cloudflare ($(grep -v '^ *$' "$TMPD/cf.out" | tail -n1 | sed 's/^[ !]*//')); retrying every minute"
+		fi
+		watch_note "cf-fail" "WARNING" "A problem with $SRC_HOST, but I could NOT take over" \
+			"$why. The takeover did not happen: $reason. If needed, by hand: $SELF takeover"
+		return 0
+	fi
+	if [ "${#users[@]}" -gt 0 ]; then
+		# only the chosen accounts: they stop being copied, the rest stay copies
+		# cron jobs are started only for the newly taken ones: for an account taken earlier they are already managed here
+		for u in "${users[@]}"; do
+			if [ -d "$HESTIA/data/users/$u" ] && ! is_taken "$u"; then
+				date +%s > "$STATE_DIR/taken/$u"
+				fresh+=("$u")
+			fi
+		done
+		CRONS_RESUMED=0
+		[ "${#fresh[@]}" -gt 0 ] && crons_resume "${fresh[@]}"
+		what="the accounts ${users[*]} from $SRC_HOST"
+		tail="The cron jobs of these accounts are running here ($CRONS_RESUMED accounts); they are no longer copied from there, and the other accounts stay copies."
+	else
+		role_set active
+		db_state_reset
+		rm -f "$CRON_FILE"
+		crons_resume
+		what="the work of $SRC_HOST"
+		tail="The customers' cron jobs are running here ($CRONS_RESUMED accounts), copying from there is stopped."
+	fi
+	rm -f "$STATE_DIR/watch" "$STATE_DIR/auto-armed" "$STATE_DIR/auto-pause"
+	date +%s > "$STATE_DIR/auto-took"
+	AUTO_TAKEOVER="no"
+	config_save
+	log "takeover: this server automatically took over $what ($n_ok of $n_all records in Cloudflare)"
+	reason=""
+	[ "$n_ok" -lt "$n_all" ] && reason=" WARNING: the remaining $((n_all - n_ok)) records were not changed - finish with: $SELF takeover."
+	notify_all "TAKEOVER" "The standby server took over $what automatically" \
+		"$why; on this server $PRE_OK of $PRE_ALL watched sites work. In Cloudflare $n_ok of $n_all records were changed: $old -> $new.$reason $tail The last full copy was from $(date -d "@$t" '+%F %H:%M') - whatever was done there after that is not here. To revert the Cloudflare change: $SELF cf-undo. When $SRC_HOST comes back its data for what was taken over will be old: do not point Cloudflare at it (see: $SELF status)."
+	return 0
+}
+
+# After an automatic takeover: says once when the old server answers again, then stops checking.
+watch_back() {
+	tcp_open "$SRC_HOST" "$SRC_PORT" || return 0
+	local_facts
+	rm -f "$STATE_DIR/auto-took" "$WATCH_CRON"
+	if [ "$(role_get)" = "active" ]; then
+		notify_all "WARNING" "The old server $SRC_HOST answers again" \
+			"This server took over its work automatically and stays the live one. The data on $SRC_HOST is old, and the customers' cron jobs there may be running again. Do not point Cloudflare at it: run \"setup\" there with the address of this server, so that it becomes the standby."
+	else
+		notify_all "WARNING" "The old server $SRC_HOST answers again" \
+			"This server automatically took over the accounts: $(taken_users | tr '\n' ' ')- they keep working here and are not copied. On $SRC_HOST their data is old, and their cron jobs there may be running again: suspend them there (v-suspend-user ACCOUNT) and do not point Cloudflare back at it. The other accounts are copied from there again."
+	fi
+}
+
+# One check; run by cron every minute while automatic takeover is on.
+do_watch() {
+	local now role p
+	config_load || exit 0
+	(config_check) > /dev/null 2>&1 || exit 0
+	state_init
+	role=$(role_get)
+	exec 8> "$STATE_DIR/watch.lock" || exit 0
+	flock -n 8 || exit 0
+	if [ -f "$STATE_DIR/auto-took" ]; then
+		watch_back
+		return 0
+	fi
+	if [ "$role" != "standby" ] || [ "$AUTO_TAKEOVER" != "yes" ]; then
+		# nothing to watch - the cron file is not needed
+		rm -f "$WATCH_CRON"
+		return 0
+	fi
+	now=$(date +%s)
+	# pause (for a planned restart of the live server): no checking and no counting
+	p=$(cat "$STATE_DIR/auto-pause" 2> /dev/null)
+	if [[ "$p" =~ ^[0-9]+$ ]] && [ "$now" -lt "$p" ]; then
+		rm -f "$STATE_DIR/watch"
+		date +%s > "$STATE_DIR/watch.last"
+		return 0
+	fi
+	rm -f "$STATE_DIR/auto-pause"
+	# Under Attack turned on from here: through Cloudflare only its own check is visible now, not the sites -
+	# so there is no checking and no takeover; once a day a reminder says it is still on
+	if [ -f "$STATE_DIR/under-attack" ]; then
+		rm -f "$STATE_DIR/watch"
+		date +%s > "$STATE_DIR/watch.last"
+		# every 5 minutes: is it still on in Cloudflare - it may have been turned off by hand there
+		p=$(sed -n 's/^check=//p' "$STATE_DIR/under-attack")
+		[[ "$p" =~ ^[0-9]+$ ]] || p=0
+		if [ $((now - p)) -ge 300 ]; then
+			if [ "$p" -gt 0 ]; then
+				sed -i "s/^check=.*/check=$now/" "$STATE_DIR/under-attack"
+			else
+				printf 'check=%s\n' "$now" >> "$STATE_DIR/under-attack"
+			fi
+			if uam_check; then
+				local_facts
+				notify_all "OK" "Under Attack is no longer on in Cloudflare" \
+					"It was turned off in Cloudflare itself, not from here. The checks of the sites on $SRC_HOST are running again and automatic takeover works again."
+				return 0
+			fi
+		fi
+		p=$(sed -n 's/^remind=//p' "$STATE_DIR/under-attack")
+		[[ "$p" =~ ^[0-9]+$ ]] || p=0
+		if [ $((now - p)) -ge 86400 ]; then
+			sed -i "s/^remind=.*/remind=$now/" "$STATE_DIR/under-attack"
+			local_facts
+			notify_all "ATTACK" "Under Attack in Cloudflare is still on" \
+				"It was turned on from here for the sites on $SRC_HOST. While it is on, visitors pass a check in the browser and there is no automatic takeover. When the attack stops: $SELF attack off"
+		fi
+		return 0
+	fi
+	ws_load
+	# missed checks (cron stopped, this server restarted): the counting starts over
+	if [ "$WS_LAST" -gt 0 ] && [ $((now - WS_LAST)) -gt 300 ]; then
+		WS_FIRST=0 WS_DOWNS=0 WS_KIND="" WS_NOTED=""
+	fi
+	health_check
+	date +%s > "$STATE_DIR/watch.last"
+	case "$H_VERDICT" in
+		up)
+			if [ "$WS_DOWNS" -gt 0 ]; then
+				log "watch: $SRC_HOST answers again (after $WS_DOWNS failed checks)"
+				if [ -n "$WS_NOTED" ]; then
+					local_facts
+					notify_all "OK" "The live server $SRC_HOST answers again" "The checks pass again; no takeover was done."
+				fi
+			fi
+			rm -f "$STATE_DIR/watch"
+			return 0
+			;;
+		unknown)
+			# counted neither for nor against: this server may be the one that lost its network
+			log "watch: cannot tell (ssh=$H_SSH web=$H_WEB cloudflare:${H_CF:- -})"
+			# minutes that say nothing do not count towards the time without an answer
+			[ "$WS_DOWNS" -gt 0 ] && [ "$WS_LAST" -gt 0 ] && WS_FIRST=$((WS_FIRST + now - WS_LAST))
+			WS_LAST="$now"
+			ws_save
+			return 0
+			;;
+	esac
+	# a changed page: copying stops at once, without waiting for the threshold
+	if [ "$H_VERDICT" = "changed" ] && [ ! -f "$STATE_DIR/freeze" ]; then
+		local_facts
+		freeze_set "$H_CHG"
+	fi
+	if [ "$WS_KIND" != "$H_VERDICT" ]; then
+		WS_FIRST="$now" WS_DOWNS=0 WS_NOTED="" WS_KIND="$H_VERDICT"
+	fi
+	WS_DOWNS=$((WS_DOWNS + 1))
+	WS_LAST="$now"
+	ws_save
+	log "watch: $H_VERDICT, check $WS_DOWNS in a row (ssh=$H_SSH web=$H_WEB cloudflare:$H_CF)"
+	# cron does not start exactly on the second, hence 20 seconds of tolerance; and at least three checks in a row
+	if [ $((now - WS_FIRST)) -lt $((AUTO_AFTER_MIN * 60 - 20)) ] || [ "$WS_DOWNS" -lt 3 ]; then return 0; fi
+	local_facts
+	case "$H_VERDICT" in
+		degraded)
+			# a live but overloaded server looks like a DDoS through Cloudflare: Under Attack instead of a takeover
+			if [ "$AUTO_UAM" = "yes" ] && [ "$H_SSH" = "yes" ] && armed_has attack && overload_now; then
+				auto_uam "$WS_FIRST"
+				return 0
+			fi
+			if [ "$AUTO_ON_ERROR" != "yes" ]; then
+				watch_note "degraded" "WARNING" "The sites on $SRC_HOST do not answer, but the server is alive" \
+					"For $(((now - WS_FIRST) / 60)) min the sites on $SRC_HOST have not worked through Cloudflare (${H_CF# }), while the server itself is alive (SSH port: $H_SSH, web port: $H_WEB). Takeover with a live server is not turned on - check its web server. By hand: $SELF takeover; to take over automatically in such a case too: $SELF auto on"
+				return 0
+			fi
+			;;
+		changed)
+			# without explicit opt-in - only the stopped copying and the notice about it
+			[ "$AUTO_ON_CHANGE" = "yes" ] || return 0
+			;;
+	esac
+	auto_takeover "$WS_FIRST" "$H_VERDICT"
+}
+
+auto_on() {
+	local f t="" i c n=0 d h res code m=0 x plist="" bad body tm made="no" ausers="" u on_err="no" on_chg="no" on_uam="no" nexp=0 on="down"
+	local -A okh=()
+	local -a all=()
+	[ -t 0 ] || die "Turning it on asks questions - run it from a terminal."
+	[ "$(role_get)" = "standby" ] || die "Automatic takeover is turned on on the standby server (the role now is: $(role_get))."
+	cf_need_tools || exit 1
+	if ! is_ipv4 "$SRC_PUBLIC_IP" || is_private_ip "$SRC_PUBLIC_IP"; then
+		die "The public address of the live server is not set - run: $SELF setup"
+	fi
+	cron_self_ok
+	local_facts
+	pick_dst_ip || die "Hestia on this server has no IP address at all."
+	tmp_dir
+	printf '%sAutomatic takeover%s\n' "$C_B" "$C_0"
+	echo "  When it is on, this server checks $SRC_HOST every minute and takes over the work BY ITSELF,"
+	echo "  without asking - including changing the records in Cloudflare - if at the same time:"
+	echo "   - the SSH port of $SRC_HOST does not answer,"
+	echo "   - its web ports do not answer,"
+	echo "   - Cloudflare reports that it cannot reach its sites (error 521, 522 or 523),"
+	echo "  and this lasts without a break for the set time. It does NOT switch back to the old server by itself."
+	echo
+	while IFS= read -r u; do
+		is_taken "$u" || all+=("$u")
+	done < <(copied_users)
+	SCOPE="all" PICKED=() CF_USERS=()
+	if [ "${#all[@]}" -gt 1 ]; then
+		ask_scope "What should this server take over automatically?" "${all[@]}" || {
+			echo "  Declined - nothing was changed."
+			return 0
+		}
+	fi
+	if [ "$SCOPE" = "users" ]; then
+		ausers="${PICKED[*]}"
+		CF_USERS=("${PICKED[@]}")
+	fi
+	x="${DST_PUBLIC_IP:-$L_DEF_IP}"
+	while :; do
+		ask_val "  Public address of this server (Cloudflare will point to it)" "$x"
+		x="$REPLY"
+		if is_ipv4 "$x" && ! is_private_ip "$x" && [ "$x" != "$SRC_PUBLIC_IP" ]; then break; fi
+		echo "  A public IPv4 address is needed, different from that of the live server."
+		x=""
+	done
+	DST_PUBLIC_IP="$x"
+
+	f="${CF_TOKEN_FILE:-/root/.hestia-standby-cf-token}"
+	ask_val "  File with the Cloudflare API token" "$f"
+	f="$REPLY"
+	[[ "$f" =~ ^/[^[:space:]]+$ ]] || die "A full path without spaces is needed."
+	if [ ! -e "$f" ]; then
+		echo "  The file does not exist - creating it now, readable by root only."
+		echo "  The token needs the permissions Zone -> DNS -> Edit and Zone -> Zone -> Read; best limited to the zones needed."
+		IFS= read -rs -p "  API token (not shown while you type): " t || exit 1
+		echo
+		t="${t//[[:space:]]/}"
+		[[ "$t" =~ ^[A-Za-z0-9._-]{20,}$ ]] || die "This does not look like a Cloudflare API token - nothing was written."
+		(
+			umask 077
+			printf '%s\n' "$t" > "$f"
+		) || die "Cannot write $f"
+		t=""
+		made="yes"
+		ok "The token was written to $f (readable by root only)."
+	fi
+	[ -f "$f" ] && [ -r "$f" ] || die "Cannot read $f"
+	if [ -n "$(find "$f" -maxdepth 0 \( -perm /077 -o ! -user root \) 2> /dev/null)" ]; then
+		die "The file $f is readable by others or is not owned by root - fix it: chown root:root $f && chmod 600 $f"
+	fi
+	CF_TOKEN_FILE="$f" CF_TOKEN="" CF_ASK="no" CF_TOKEN_ENV=""
+
+	if ! cf_plan "$SRC_PUBLIC_IP" "$DST_PUBLIC_IP"; then
+		# a token typed just now that does not work is not kept - otherwise it would not ask next time
+		[ "$made" = "yes" ] && rm -f "$f" && echo "  The file $f was deleted - run again and enter the right token."
+		die "Could not read the records from Cloudflare - automatic takeover is NOT turned on."
+	fi
+	n="${#CFP_PICK[@]}"
+	[ "$n" -gt 0 ] || die "There are no records in Cloudflare pointing to $SRC_PUBLIC_IP for the domains on this server - there is nothing to switch. Check the address ($SELF setup) and whether any accounts have been copied yet."
+	echo "  On a takeover $n records will be changed ($SRC_PUBLIC_IP -> $DST_PUBLIC_IP), for example:"
+	for i in "${!CFP_PICK[@]}"; do
+		c="${CFP_PICK[$i]}"
+		[ "$i" -lt 8 ] && printf '    %-4s %s\n' "${CF_R_TYPE[$c]}" "${CF_R_NAME[$c]}"
+		if [ "${CF_R_TYPE[$c]}" = "A" ] && [ "${CF_R_PROX[$c]}" = "true" ]; then okh[$(to_idn "${CF_R_NAME[$c]}")]=1; fi
+	done
+	[ "${#CFP_LEFT[@]}" -gt 0 ] && echo "  Will not be touched (not domains on this server): ${CFP_LEFT[*]:0:8}"
+	[ "${#okh[@]}" -gt 0 ] || die "None of these records goes through Cloudflare (orange cloud) - without that there is no way to check from outside whether the server is down."
+	if ask_yn "  Check that the token can also make changes? (one record is written with the same content - nothing changes)" y; then
+		c="${CFP_PICK[0]}"
+		body=$(jq -cn --arg c "$(printf '%s' "${CF_R_C64[$c]}" | base64 -d)" '{content: $c}')
+		if cf_api PATCH "/zones/${CF_ZONE_ID[${CF_R_ZONE[$c]}]}/dns_records/${CF_R_ID[$c]}" "$body"; then
+			ok "The token can change records."
+		elif [[ "$CF_HTTP" =~ ^(401|403)$ ]]; then
+			[ "$made" = "yes" ] && rm -f "$f" && echo "  The file $f was deleted - run again with a token that is allowed to make changes."
+			die "The token cannot change records ($CF_ERR) - the permission Zone -> DNS -> Edit is needed. Automatic takeover is NOT turned on."
+		else
+			warn "Could not verify the permission to make changes ($CF_ERR) - continuing, but check it."
+		fi
+	fi
+
+	step "Choosing sites to ask Cloudflare through whether the server answers"
+	i=0
+	for h in "${!okh[@]}"; do
+		[[ "$h" =~ $RE_PROBE ]] || continue
+		i=$((i + 1))
+		[ "$i" -le 12 ] || break
+		read -r res code < <(cf_probe "$h")
+		[ "$res" = "up" ] || continue
+		read -r res code < <(local_probe "$h")
+		[ "$res" = "up" ] || continue
+		plist+=" $h"
+		m=$((m + 1))
+		[ "$m" -ge 3 ] && break
+	done
+	plist="${plist# }"
+	if [ -z "$plist" ]; then
+		echo "  Found no site whose home page answers straight through Cloudflare with code 200."
+		echo "  Name at least one - a path is allowed, e.g. example.com/robots.txt"
+	fi
+	while :; do
+		ask_val "  Sites to check through Cloudflare (space-separated; SITE/path is allowed)" "$plist"
+		plist="$REPLY"
+		bad=""
+		[ -n "$plist" ] || bad="yes"
+		for d in $plist; do
+			if ! [[ "$d" =~ $RE_PROBE ]]; then
+				echo "  '$d' is not a site name."
+				bad="yes"
+				continue
+			fi
+			if [ -z "${okh[$(to_idn "${d%%/*}")]:-}" ]; then
+				echo "  ${d%%/*}: is not among the records pointing to $SRC_PUBLIC_IP that go through Cloudflare."
+				bad="yes"
+				continue
+			fi
+			read -r res code < <(cf_probe "$d")
+			if [ "$res" != "up" ]; then
+				echo "  $d: does not answer straight through Cloudflare right now (code $code; a 200 from the server itself is needed) - not usable as a check."
+				bad="yes"
+				continue
+			fi
+			read -r res code < <(local_probe "$d")
+			if [ "$res" != "up" ]; then
+				echo "  $d: does not work from this server (code $code) - before relying on it, fix it here or choose another site."
+				bad="yes"
+			fi
+		done
+		[ -z "$bad" ] && break
+		echo "  At least one usable site is needed."
+		plist=""
+	done
+	AUTO_PROBES="$plist"
+
+	echo
+	echo "  Content watching: if a text that is always on the page disappears (a replaced page after a"
+	echo "  hack), copying stops at once so that the clean copy stays here, and you get a notice."
+	: > "$TMPD/expect.new"
+	for d in $plist; do
+		probe_fetch cf "$d" "$TMPD/e.h" "$TMPD/e.b" > /dev/null
+		x=$(page_title "$TMPD/e.b")
+		while :; do
+			ask_val "  $d - a text that is always on the page (a dash = do not watch)" "$x"
+			x="$REPLY"
+			if [ -z "$x" ] || [ "$x" = "-" ]; then
+				x=""
+				break
+			fi
+			if [ "${#x}" -lt 4 ]; then
+				echo "  At least 4 characters are needed."
+				x=""
+				continue
+			fi
+			if ! LC_ALL=C grep -qF -- "$x" "$TMPD/e.b"; then
+				echo "  This text is not on the page right now."
+				x=""
+				continue
+			fi
+			read -r res code < <(local_probe "$d" "$x")
+			[ "$res" = "up" ] && break
+			echo "  On this server the page does not have this text - the copy here is different; choose another text."
+			x=""
+		done
+		if [ -n "$x" ]; then
+			printf '%s\t%s\n' "$d" "$(printf '%s' "$x" | base64 -w0)" >> "$TMPD/expect.new"
+			nexp=$((nexp + 1))
+		fi
+	done
+
+	while :; do
+		ask_val "  Take over after how many minutes without an answer (2-120)" "$AUTO_AFTER_MIN"
+		[[ "$REPLY" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$REPLY))" -ge 2 ] && [ "$((10#$REPLY))" -le 120 ] && break
+		echo "  A number from 2 to 120."
+	done
+	if [ "$((10#$REPLY))" -lt 5 ]; then
+		echo "  Warning: an ordinary restart of $SRC_HOST often takes longer than $((10#$REPLY)) min and will trigger a takeover."
+		echo "  Before a planned restart run: $SELF auto pause 15"
+	fi
+	AUTO_AFTER_MIN="$((10#$REPLY))"
+	tm=$(timer_minutes) || tm=""
+	x="$AUTO_MAX_AGE_MIN"
+	if [ -n "$tm" ] && [ "$x" -lt $((tm * 2 + 30)) ]; then x=$((tm * 2 + 30)); fi
+	while :; do
+		ask_val "  Do not take over if the last full copy is older than (minutes)" "$x"
+		[[ "$REPLY" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$REPLY))" -ge 10 ] && break
+		echo "  A number, at least 10."
+	done
+	AUTO_MAX_AGE_MIN="$((10#$REPLY))"
+	echo "  I always take over by myself on a full outage. Optionally in two more cases, but only if the same site works here:"
+	if ask_yn "  Also take over when the server is alive but the sites return an error (500, 502, 503...)?" n; then
+		on_err="yes"
+		on+=" error"
+	fi
+	if [ "$nexp" -gt 0 ] && ask_yn "  Also take over on a changed page - with the copy from here? (otherwise I only stop copying and notify)" n; then
+		on_chg="yes"
+		on+=" change"
+	fi
+	echo "  With a live but overloaded server (looks like a DDoS) I do not take over - the traffic would come here. Instead I can"
+	echo "  turn on Under Attack mode in Cloudflare for its zones: every visitor passes a check in the browser, and"
+	echo "  automated requests to the sites (API, payments) stop getting through. It is turned off by hand: $SELF attack off"
+	echo "  If you answer yes, I check the token's permission: I write to one zone the setting it already has - nothing changes."
+	if ask_yn "  Turn on Under Attack by myself on an overload?" n; then
+		# the Zone Settings permission is needed too: it is checked by reading and by writing the same value
+		x=""
+		if uam_zones > /dev/null 2>&1 && [ "${#UAM_Z[@]}" -gt 0 ] && cf_api GET "/zones/${CF_ZONE_ID[${UAM_Z[0]}]}/settings/security_level"; then
+			x=$(jq -r '.result.value // empty' "$TMPD/cf.json" 2> /dev/null)
+		fi
+		if ! [[ "$x" =~ ^[a-z_]{1,40}$ ]]; then
+			warn "The token cannot read this setting (${CF_ERR:--}) - the permission Zone -> Zone Settings -> Edit is needed too. Under Attack will not be turned on automatically."
+		elif cf_api PATCH "/zones/${CF_ZONE_ID[${UAM_Z[0]}]}/settings/security_level" "{\"value\":\"$x\"}"; then
+			on_uam="yes"
+			on+=" attack"
+			ok "The token can change this setting (${#UAM_Z[@]} zones)."
+		elif [[ "$CF_HTTP" =~ ^(401|403)$ ]]; then
+			warn "The token cannot change this setting ($CF_ERR) - the permission Zone -> Zone Settings -> Edit is needed too. Under Attack will not be turned on automatically."
+		else
+			on_uam="yes"
+			on+=" attack"
+			warn "Could not verify the permission for this setting ($CF_ERR) - turning it on, but check it with: $SELF attack on"
+		fi
+	fi
+	while :; do
+		ask_val "  E-mail for notices (a dash = none; the panel notice and the cron mail to root are always sent)" "$NOTIFY_EMAIL"
+		[ "$REPLY" = "-" ] && REPLY=""
+		[ -z "$REPLY" ] && break
+		[[ "$REPLY" =~ $RE_EMAIL ]] && break
+		echo "  This does not look like an address."
+	done
+	NOTIFY_EMAIL="$REPLY"
+
+	echo
+	[ -n "$tm" ] || warn "Copying is not on a schedule ($SELF timer 15) - without it the copy here gets old and the takeover will be refused."
+	[ -r "$STATE_DIR/last" ] || warn "There is no full copy yet ($SELF sync) - until then there will be no automatic takeover."
+	[ -f "$STATE_DIR/under-attack" ] && warn "Under Attack was turned on from here - until you turn it off ($SELF attack off) the checks cannot see the sites and there is no takeover."
+	if [ -n "$ausers" ]; then echo "  Scope: only the accounts $ausers"; else echo "  Scope: the whole server"; fi
+	echo "  Taking over automatically on: a full outage$([ "$on_err" = "yes" ] && echo ", site errors")$([ "$on_chg" = "yes" ] && echo ", a changed page"); watching the content of $nexp sites."
+	[ "$on_uam" = "yes" ] && echo "  On an overload (DDoS) I turn on Under Attack in Cloudflare by myself."
+	echo "  Turning on: a check every minute; takeover after $AUTO_AFTER_MIN min without an answer from all three sides;"
+	echo "  sites to check: $AUTO_PROBES; in Cloudflare $SRC_PUBLIC_IP -> $DST_PUBLIC_IP for $n records."
+	echo "  From then on the change in Cloudflare will happen WITHOUT asking you."
+	if ! ask_yn "Turn automatic takeover on?" n; then
+		echo "  Declined - automatic takeover is not turned on. The token file stays: $CF_TOKEN_FILE"
+		return 0
+	fi
+	AUTO_TAKEOVER="yes"
+	AUTO_USERS="$ausers"
+	AUTO_ON_ERROR="$on_err"
+	AUTO_ON_CHANGE="$on_chg"
+	AUTO_UAM="$on_uam"
+	config_save || die "Cannot write $CONF_FILE"
+	cat "$TMPD/expect.new" > "$STATE_DIR/auto-expect"
+	rm -f "$STATE_DIR/watch" "$STATE_DIR/auto-took" "$STATE_DIR/auto-pause"
+	date +%s > "$STATE_DIR/watch.last"
+	printf 'old=%s\nnew=%s\nusers=%s\non=%s\ntime=%s\n' "$SRC_PUBLIC_IP" "$DST_PUBLIC_IP" "$AUTO_USERS" "$on" "$(date +%s)" > "$STATE_DIR/auto-armed"
+	{
+		echo "# hestia-standby: watches $SRC_HOST and takes over automatically. Created and removed by \"$SELF auto\"."
+		echo "* * * * * root $SELF watch"
+	} > "$WATCH_CRON" || die "Cannot write $WATCH_CRON"
+	chmod 644 "$WATCH_CRON"
+	log "auto: turned on (after $AUTO_AFTER_MIN min; sites: $AUTO_PROBES; $SRC_PUBLIC_IP -> $DST_PUBLIC_IP; accounts: ${AUTO_USERS:-all})"
+	ok "Automatic takeover is on."
+	echo "  What the check sees right now, without changes: $SELF auto test"
+	echo "  To turn it off: $SELF auto off; pause for a planned restart: $SELF auto pause 15"
+}
+
+# Pause: while it lasts there is no checking and no takeover. For a planned restart of the live server.
+auto_pause() {
+	local m="${1:-}" till
+	[ "$AUTO_TAKEOVER" = "yes" ] || die "Automatic takeover is not on - there is nothing to pause."
+	if ! [[ "$m" =~ ^[0-9]{1,4}$ ]] || [ "$((10#$m))" -gt 1440 ]; then
+		die "Expected minutes from 0 to 1440, e.g.: $SELF auto pause 15 (0 = end the pause)"
+	fi
+	m=$((10#$m))
+	if [ "$m" -eq 0 ]; then
+		rm -f "$STATE_DIR/auto-pause"
+		log "auto: the pause is removed"
+		ok "The pause is removed - automatic takeover is watching again."
+		return 0
+	fi
+	till=$(($(date +%s) + m * 60))
+	echo "$till" > "$STATE_DIR/auto-pause" || die "Cannot write to $STATE_DIR"
+	rm -f "$STATE_DIR/watch"
+	log "auto: paused for $m min"
+	ok "Automatic takeover is paused for $m min (until $(date -d "@$till" '+%H:%M')). To end it sooner: $SELF auto pause 0"
+}
+
+auto_off() {
+	local was="$AUTO_TAKEOVER"
+	auto_disarm || die "Cannot write $CONF_FILE"
+	log "auto: turned off"
+	if [ "$was" = "yes" ]; then ok "Automatic takeover is off."; else echo "  Automatic takeover was not on."; fi
+	if [ -n "$CF_TOKEN_FILE" ] && [ -e "$CF_TOKEN_FILE" ]; then echo "  The token file stays: $CF_TOKEN_FILE - delete it if you do not need it."; fi
+	if [ -f "$STATE_DIR/under-attack" ]; then echo "  ${C_Y}Under Attack in Cloudflare is still on from here${C_0} and nothing will remind you about it any more. To turn it off: $SELF attack off"; fi
+	return 0
+}
+
+# Shows what the check sees right now and what would be changed. Changes nothing.
+auto_test() {
+	local n d x res code
+	local_facts
+	pick_dst_ip
+	tmp_dir
+	printf '%sAutomatic takeover - check without changes%s\n' "$C_B" "$C_0"
+	[ "$AUTO_TAKEOVER" = "yes" ] || echo "  (it is off at the moment - $SELF auto on)"
+	[ -n "$AUTO_PROBES" ] || echo "  (no sites are chosen for the check through Cloudflare - without them it will never take over)"
+	health_check
+	echo "  SSH port $SRC_HOST:$SRC_PORT - $([ "$H_SSH" = "yes" ] && echo "answers" || echo "does NOT answer")"
+	echo "  Web ports of ${SRC_PUBLIC_IP:-$SRC_HOST} ($AUTO_WEB_PORTS) - $([ "$H_WEB" = "yes" ] && echo "answer" || echo "do NOT answer")"
+	echo "  Through Cloudflare (site=code):${H_CF:- -}"
+	for d in $AUTO_PROBES; do
+		[[ "$d" =~ $RE_PROBE ]] || continue
+		x=$(expect_for "$d")
+		read -r res code < <(local_probe "$d" "$x")
+		echo "  $d from this server: $res $code$([ -n "$x" ] && echo "; watching for the text: $x")"
+	done
+	[ -f "$STATE_DIR/freeze" ] && echo "  ${C_R}Copying is stopped${C_0} because of a changed page - $SELF unfreeze"
+	[ -f "$STATE_DIR/under-attack" ] && echo "  ${C_Y}Under Attack was turned on from here${C_0} - through Cloudflare only its own check is visible now; until you turn it off ($SELF attack off) there is no takeover."
+	case "$H_VERDICT" in
+		up) echo "  Verdict: the live server answers." ;;
+		down) echo "  Verdict: ${C_R}it does NOT answer from any side${C_0} - if this lasts $AUTO_AFTER_MIN min and automatic takeover is on, this server takes over." ;;
+		degraded) echo "  Verdict: the server is alive, but its sites do not work through Cloudflare - $([ "$AUTO_ON_ERROR" = "yes" ] && echo "takes over if they work here and the server there is not overloaded" || echo "a notice only, no takeover")." ;;
+		changed) echo "  Verdict: ${C_R}the page on$H_CHG has been changed${C_0} - copying stops; $([ "$AUTO_ON_CHANGE" = "yes" ] && echo "takes over if the copy here is clean" || echo "no takeover")." ;;
+		*) echo "  Verdict: cannot tell (not visible from here and Cloudflare does not confirm it) - not counted, no takeover." ;;
+	esac
+	if [ "$H_VERDICT" = "degraded" ] && [ "$AUTO_UAM" = "yes" ]; then echo "  If the server there is overloaded, it turns on Under Attack in Cloudflare instead of taking over."; fi
+	ws_load
+	[ "$WS_DOWNS" -gt 0 ] && echo "  So far: $WS_DOWNS failed checks in a row since $(date -d "@$WS_FIRST" '+%H:%M')."
+	if [ -n "$CF_TOKEN_FILE" ] && [ -r "$CF_TOKEN_FILE" ] && is_ipv4 "$SRC_PUBLIC_IP"; then
+		CF_ASK="no" CF_TOKEN="" CF_TOKEN_ENV=""
+		IFS=' ' read -ra CF_USERS <<< "$AUTO_USERS"
+		if cf_plan "$SRC_PUBLIC_IP" "${DST_PUBLIC_IP:-$L_DEF_IP}"; then
+			n="${#CFP_PICK[@]}"
+			echo "  On a takeover $n records would be changed in Cloudflare: $SRC_PUBLIC_IP -> ${DST_PUBLIC_IP:-$L_DEF_IP}."
+		fi
+	else
+		echo "  The Cloudflare token file is not set or cannot be read - without it there will be no takeover."
+	fi
+	echo "  Nothing was changed."
+}
+
+do_auto() {
+	config_load || die "No settings ($CONF_FILE) - run: $SELF setup"
+	config_check
+	state_init
+	case "${1:-}" in
+		on) auto_on ;;
+		off) auto_off ;;
+		test) auto_test ;;
+		pause) auto_pause "${2:-}" ;;
+		"")
+			if [ "$AUTO_TAKEOVER" = "yes" ]; then
+				echo "  Automatic takeover is on: after $AUTO_AFTER_MIN min without an answer; sites to check: $AUTO_PROBES."
+				if [ -n "$AUTO_USERS" ]; then echo "  Scope: only the accounts $AUTO_USERS"; else echo "  Scope: the whole server"; fi
+				if [ "$AUTO_UAM" = "yes" ]; then echo "  On an overload (DDoS): turns on Under Attack in Cloudflare."; fi
+			else
+				echo "  Automatic takeover is off."
+			fi
+			echo "  Commands: $SELF auto on | off | pause MIN | test"
+			;;
+		*) die "Expected: $SELF auto on | off | pause MIN | test" ;;
+	esac
+}
+
 #------------------------------ Takeover ---------------------------------------
+# Takeover of chosen accounts only (ARGS_USERS): they start working here and stop being
+# copied, the rest stay copies. Returns 1 on cancel.
+takeover_users() {
+	local u t now
+	local -a fresh=()
+	now=$(date +%s)
+	[ "$(role_get)" = "standby" ] || die "This server has already taken over everything - there is nothing to take over per account."
+	for u in "${ARGS_USERS[@]}"; do
+		if [ ! -r "$STATE_DIR/status/$u.ok" ] || [ ! -d "$HESTIA/data/users/$u" ]; then
+			die "There is no good copy of the account '$u' here - cannot take it over. Copied accounts: $(copied_users | tr '\n' ' ')"
+		fi
+	done
+	printf '%sTakeover: this server takes over the accounts: %s%s\n' "$C_B" "${ARGS_USERS[*]}" "$C_0"
+	for u in "${ARGS_USERS[@]}"; do
+		if is_taken "$u"; then
+			echo "  $u: already taken over here - only Cloudflare is left for it."
+			continue
+		fi
+		fresh+=("$u")
+		t=$(cat "$STATE_DIR/status/$u.ok")
+		[[ "$t" =~ ^[0-9]+$ ]] || t="$now"
+		echo "  $u: the good copy is from $(ago $((now - t)))"
+		if [ "$(sed -n 2p "$STATE_DIR/status/$u" 2> /dev/null)" = "fail" ]; then
+			echo "  ${C_Y}! $u: the last copy failed - $(sed -n 3p "$STATE_DIR/status/$u")${C_0}"
+		fi
+	done
+	[ "${#fresh[@]}" -gt 0 ] || return 0
+	step "Checking whether $SRC_HOST answers"
+	if ssh_open && rsh true 2> /dev/null < /dev/null; then
+		echo "  $SRC_HOST answers. So that nothing is lost, first stop writing to these accounts there"
+		echo "  (e.g. maintenance mode on the sites) and then make the last copy."
+		if ask_yn "Make one last copy of these accounts now?" y; then
+			(
+				ARGS_USERS=("${fresh[@]}")
+				do_sync
+			) || warn "The last copy finished with problems - see above."
+		fi
+	else
+		echo "  $SRC_HOST does not answer ($CONN_ERR) - continuing with what has already been copied."
+	fi
+	echo
+	echo "  After you confirm:"
+	echo "   - these accounts stop being copied from $SRC_HOST, so that their new data here is not overwritten;"
+	echo "   - their cron jobs are started on this server;"
+	echo "   - the other accounts stay copies and keep being updated;"
+	echo "   - then you will be asked separately about Cloudflare."
+	if ! ask_yn "Should these accounts be taken over here?" n; then
+		echo "  Declined - nothing was changed."
+		return 1
+	fi
+	for u in "${fresh[@]}"; do
+		date +%s > "$STATE_DIR/taken/$u"
+	done
+	crons_resume "${fresh[@]}"
+	log "takeover: taken over the accounts ${fresh[*]}"
+	ok "Taken over here: ${fresh[*]} (cron jobs started: $CRONS_RESUMED accounts)."
+	notify_panel "This server took over the accounts ${fresh[*]} from $SRC_HOST ($(date '+%F %H:%M'))."
+	return 0
+}
 # This server takes over the work: stops the copying from there, starts the customers' cron jobs
 # and (after a separate confirmation) points Cloudflare here.
 do_takeover() {
-	local role f u t n=0 oldest=0 now old new x
+	local role f t n=0 oldest=0 now old new x u
 	config_load || die "No settings ($CONF_FILE) - run: $SELF setup"
 	config_check
 	state_init
@@ -1922,17 +3743,29 @@ do_takeover() {
 	role=$(role_get)
 	[ "$role" != "none" ] || die "This server is not set up as a standby - there is nothing to take over."
 	lock_take
+	role=$(role_get)      # the automatic takeover may have finished in the meantime
 	local_facts
 	pick_dst_ip || die "Hestia on this server has no IP address at all."
 	now=$(date +%s)
-	printf '%sTakeover: this server takes over the work of %s%s\n' "$C_B" "$SRC_HOST" "$C_0"
-	if [ "$role" = "active" ]; then
+	CF_USERS=()
+	if [ "${#ARGS_USERS[@]}" -gt 0 ]; then
+		takeover_users || exit 0
+		CF_USERS=("${ARGS_USERS[@]}")
+	else
+		printf '%sTakeover: this server takes over the work of %s%s\n' "$C_B" "$SRC_HOST" "$C_0"
+		echo "  (for chosen accounts only: $SELF takeover ACCOUNT... or from the menu)"
+	fi
+	if [ "${#CF_USERS[@]}" -gt 0 ]; then
+		:
+	elif [ "$role" = "active" ]; then
 		echo "  This server is already live (since $(role_since)). Continuing with Cloudflare only."
 	else
 		for f in "$STATE_DIR"/status/*.ok; do
 			[ -f "$f" ] || continue
+			u="${f##*/}"
+			is_taken "${u%.ok}" && continue
 			n=$((n + 1))
-			t=$(cat "$f")
+			t=$(file_num "$f")
 			if [ "$oldest" -eq 0 ] || [ "$t" -lt "$oldest" ]; then oldest="$t"; fi
 		done
 		if [ "$n" -eq 0 ]; then
@@ -1971,21 +3804,15 @@ do_takeover() {
 		if [ -e "$CRON_FILE" ]; then
 			rm -f "$CRON_FILE" && ok "The copy schedule is stopped."
 		fi
-		n=0
-		for f in "$STATE_DIR"/orig/*/cron.conf; do
-			[ -f "$f" ] || continue
-			u="${f%/cron.conf}"
-			u="${u##*/}"
-			[ -d "$HESTIA/data/users/$u" ] || continue
-			cp -p "$f" "$HESTIA/data/users/$u/cron.conf" && hrun v-rebuild-cron-jobs "$u" && n=$((n + 1))
-		done
-		ok "The customers' cron jobs are running ($n accounts)."
+		auto_disarm
+		crons_resume
+		ok "The customers' cron jobs are running ($CRONS_RESUMED accounts)."
 		notify_panel "This server took over the work of $SRC_HOST ($(date '+%F %H:%M'))."
 	fi
 
 	echo
 	old="${CF_OLD_IP:-$SRC_PUBLIC_IP}"
-	new="${CF_NEW_IP:-$L_DEF_IP}"
+	new="${CF_NEW_IP:-${DST_PUBLIC_IP:-$L_DEF_IP}}"
 	echo "  Cloudflare: the records of the domains of this server that point to the previous server must point here."
 	if ask_yn "Read the records from Cloudflare now? (an API token is needed; nothing changes without one more confirmation)" y; then
 		while ! is_ipv4 "$old" || is_private_ip "$old"; do
@@ -2008,6 +3835,17 @@ do_takeover() {
 		echo "  Skipped. Later: $SELF takeover (it will only do the Cloudflare part)."
 	fi
 	echo
+	if [ -f "$STATE_DIR/under-attack" ]; then
+		echo "  ${C_Y}Under Attack in Cloudflare is still on from here${C_0} - visitors pass a check in the browser. To turn it off: $SELF attack off"
+	fi
+	if [ "${#CF_USERS[@]}" -gt 0 ]; then
+		echo "  What comes next:"
+		echo "   - Check that the sites of these accounts open from this server."
+		echo "   - On $SRC_HOST the accounts are still active. So that they do not work in two places (cron, mail), suspend them there:"
+		echo "       v-suspend-user ACCOUNT"
+		echo "   - To make an account a copy again: $SELF standby ACCOUNT (its data here will be replaced with the data from there)."
+		return 0
+	fi
 	echo "  What comes next:"
 	echo "   - Check that the sites also open straight from this server, e.g.:"
 	echo "       curl -sk -o /dev/null -w '%{http_code}' --resolve DOMAIN:443:$new https://DOMAIN/"
@@ -2015,29 +3853,78 @@ do_takeover() {
 	echo "     upload this script there, run \"setup\" with the address of this server and \"sync\" - that makes it"
 	echo "     a standby of this one. If you later want the work to go back there: \"takeover\" on it."
 }
-# Back to standby: the next copy will overwrite the data here.
+# Back to being a copy: the next copy will overwrite the data here. For the whole server
+# or only for chosen accounts (ARGS_USERS or the picker menu).
 do_standby() {
-	local f u
+	local f u role
+	local -a users=() tk=() all=()
 	config_load || die "No settings ($CONF_FILE) - run: $SELF setup"
 	state_init
 	[ -t 0 ] || die "This is done by hand, from a terminal - it asks for confirmation."
-	case "$(role_get)" in
-		standby)
-			echo "  This server is already a standby."
+	role=$(role_get)
+	[ "$role" != "none" ] || die "This server is not set up - run: $SELF setup"
+	mapfile -t tk < <(taken_users)
+	if [ "$role" = "standby" ] && [ "${#tk[@]}" -eq 0 ]; then
+		echo "  This server is already a standby."
+		return 0
+	fi
+	if [ "${#ARGS_USERS[@]}" -gt 0 ]; then
+		users=("${ARGS_USERS[@]}")
+	elif [ "$role" = "standby" ]; then
+		pick_users "Which of the taken-over accounts should become a copy of $SRC_HOST again?" "${tk[@]}" || {
+			echo "  Declined."
 			return 0
-			;;
-		none) die "This server is not set up - run: $SELF setup" ;;
-	esac
+		}
+		users=("${PICKED[@]}")
+	fi
 	lock_take
+	if [ "${#users[@]}" -gt 0 ]; then
+		for u in "${users[@]}"; do
+			if [ "$role" = "standby" ]; then
+				is_taken "$u" || die "The account '$u' has not been taken over here - it is a copy already."
+			elif [ ! -r "$STATE_DIR/status/$u.ok" ] || [ ! -d "$HESTIA/data/users/$u" ]; then
+				die "The account '$u' was not copied from $SRC_HOST - it cannot become a copy again."
+			fi
+		done
+		echo "  Accounts: ${users[*]}"
+		echo "  If they become copies again, the next copy from $SRC_HOST will REPLACE their sites, mail and"
+		echo "  databases here with the ones from there. Anything written here after the takeover and not carried over there will be lost."
+		if [ "$role" = "active" ]; then
+			echo "  The other accounts keep working here; for the listed ones this server becomes a standby again."
+		fi
+		ask_yn "Are you sure these accounts work on $SRC_HOST and must be copies here again?" n || {
+			echo "  Declined."
+			return 0
+		}
+		if [ "$role" = "active" ]; then
+			# the whole server had been taken over: everything copied stays here as taken over, except the listed ones
+			mapfile -t all < <(copied_users)
+			for u in ${all[@]+"${all[@]}"}; do
+				in_list "$u" "${users[*]}" || is_taken "$u" || date +%s > "$STATE_DIR/taken/$u"
+			done
+			role_set standby
+			rm -f "$STATE_DIR/auto-took" "$WATCH_CRON"
+		fi
+		for u in "${users[@]}"; do
+			user_to_standby "$u"
+		done
+		log "standby: copies again: the accounts ${users[*]}"
+		ok "Copies of $SRC_HOST again: ${users[*]}; their cron jobs here are stopped."
+		echo "  Next: $SELF sync ${users[*]}"
+		[ -e "$CRON_FILE" ] || echo "  Copying is not on a schedule - start it: $SELF timer 5"
+		return 0
+	fi
 	echo "  This server has been live since $(role_since). If it becomes a standby, the next copy from"
 	echo "  $SRC_HOST will REPLACE the sites, the mail and the databases here with the ones from there. Anything written here"
 	echo "  after the takeover and not carried over there will be lost."
+	echo "  (for chosen accounts only: $SELF standby ACCOUNT...)"
 	ask_yn "Are you sure that $SRC_HOST is the live server and this one must become a standby again?" n || {
 		echo "  Declined."
 		return 0
 	}
 	role_set standby
 	db_state_reset
+	auto_disarm
 	log "standby: this server is a standby again"
 	# the customers' cron jobs stop at once; the account settings are applied
 	# again on the next copy, because work has been done here in the meantime
@@ -2045,10 +3932,10 @@ do_standby() {
 		[ -f "$f" ] || continue
 		u="${f%/cron.conf}"
 		u="${u##*/}"
-		[ -f "$STATE_DIR/digest/$u" ] || continue
+		[ -f "$STATE_DIR/digest/$u" ] || [ -f "$STATE_DIR/orig/$u/cron.conf" ] || continue
 		sed -i "s/ SUSPENDED='no'/ SUSPENDED='yes'/" "$f" && hrun v-rebuild-cron-jobs "$u"
 	done
-	rm -f "$STATE_DIR"/digest/* "$STATE_DIR"/failed/* "$STATE_DIR"/partial/*
+	rm -f "$STATE_DIR"/digest/* "$STATE_DIR"/failed/* "$STATE_DIR"/partial/* "$STATE_DIR"/taken/* "$STATE_DIR/freeze"
 	: > "$STATE_DIR/adopted.new"
 	for f in "$STATE_DIR"/status/*.ok; do
 		[ -f "$f" ] || continue
@@ -2062,10 +3949,11 @@ do_standby() {
 
 #-------------------------------- Setup ----------------------------------------
 do_setup() {
-	local role fp line x n=0 both="" pub ans
+	local role fp line x n=0 both="" pub ans was_host was_pub was_auto
 	[ -t 0 ] || die "The setup asks questions - run it from a terminal."
 	config_load
 	state_init
+	was_host="$SRC_HOST" was_pub="$SRC_PUBLIC_IP" was_auto="$AUTO_TAKEOVER"
 	role=$(role_get)
 	local_facts
 	printf '%sStandby server setup%s\n' "$C_B" "$C_0"
@@ -2202,6 +4090,13 @@ do_setup() {
 		fi
 	fi
 
+	if [ "$role" != "standby" ] || [ "$was_host" != "$SRC_HOST" ] || [ "$was_pub" != "$SRC_PUBLIC_IP" ]; then
+		auto_disarm
+		rm -f "$STATE_DIR/freeze"
+		[ "$was_auto" = "yes" ] && warn "Automatic takeover was turned off because the server or the addresses changed - turn it on again: $SELF auto on"
+	fi
+	# a copy from the previous server does not count as a copy from the new one
+	if [ -n "$was_host" ] && [ "$was_host" != "$SRC_HOST" ]; then rm -f "$STATE_DIR/last" "$STATE_DIR/unreachable"; fi
 	config_save || die "Cannot write $CONF_FILE"
 	if [ "$role" != "standby" ]; then
 		role_set standby
@@ -2213,6 +4108,7 @@ do_setup() {
 	echo "   1. $SELF sync --dry-run     - to see what will change"
 	echo "   2. $SELF sync               - the first copy (it may take long)"
 	echo "   3. $SELF timer 15           - then on a schedule"
+	echo "   4. $SELF auto on            - if you want this server to take over by itself when the live one fails (optional)"
 	echo "  Before the first copy, install the same PHP versions here as on the live server (v-add-web-php VERSION)."
 	echo "  \"sync --dry-run\" shows which ones are missing; missing web templates are fetched automatically."
 	if [[ "${L_CONF[BACKUP_SYSTEM]:-}" =~ (sftp|ftp|b2|rclone) ]]; then
@@ -2222,23 +4118,71 @@ do_setup() {
 }
 
 #---------------------------------- Menu ---------------------------------------
+# From the menu: asks for the scope and starts the takeover.
+menu_takeover() {
+	local u
+	local -a list=()
+	config_load || die "No settings ($CONF_FILE) - run: $SELF setup"
+	state_init
+	ARGS_USERS=()
+	if [ "$(role_get)" = "standby" ]; then
+		while IFS= read -r u; do
+			is_taken "$u" || list+=("$u")
+		done < <(copied_users)
+		if [ "${#list[@]}" -gt 0 ]; then
+			ask_scope "What should this server take over?" "${list[@]}" || {
+				echo "  Declined."
+				return 0
+			}
+			[ "$SCOPE" = "users" ] && ARGS_USERS=("${PICKED[@]}")
+		fi
+	fi
+	do_takeover
+}
+menu_auto() {
+	local a m
+	echo "  Automatic takeover:"
+	echo "   1) Turn on or change its settings"
+	echo "   2) Turn off"
+	echo "   3) Pause - before a planned restart of the live server"
+	echo "   4) Check what it sees right now (no changes)"
+	echo "   5) Resume copying that was stopped because of a changed page"
+	echo "   6) Under Attack in Cloudflare - turn on or put back by hand"
+	echo "   0) Back"
+	read -r -p "  Choice: " a || exit 0
+	case "$a" in
+		1) sub do_auto on ;;
+		2) sub do_auto off ;;
+		3)
+			read -r -p "  For how many minutes (0 = end the pause): " m || exit 0
+			[ -n "$m" ] && sub do_auto pause "$m"
+			;;
+		4) sub do_auto test ;;
+		5) sub do_unfreeze ;;
+		6)
+			read -r -p "  on = turn on, off = put back the previous setting: " m || exit 0
+			case "$m" in on | off) sub do_attack "$m" ;; esac
+			;;
+	esac
+}
 do_menu() {
 	local a m
 	while :; do
 		config_load > /dev/null 2>&1
 		echo
-		printf '%shestia-standby%s - role: %s' "$C_B" "$C_0" "$(role_get | sed 's/standby/standby/; s/active/LIVE/; s/none/not set up/')"
+		printf '%shestia-standby%s - role: %s' "$C_B" "$C_0" "$(role_get | sed 's/standby/standby (replica)/; s/active/LIVE/; s/none/not set up/')"
 		[ -n "$SRC_HOST" ] && printf ', the other server: %s' "$SRC_HOST"
 		echo
 		echo "  1) Setup"
 		echo "  2) Check what would change (no changes made)"
 		echo "  3) Copy now"
 		echo "  4) Status"
-		echo "  5) Schedule"
-		echo "  6) This server takes over the work (takeover)"
-		echo "  7) Revert the last change in Cloudflare"
-		echo "  8) This server becomes a standby again"
-		echo "  9) Exit"
+		echo "  5) Copy schedule"
+		echo "  6) Take over by hand - the whole server or chosen accounts"
+		echo "  7) Automatic takeover - turn on, turn off, pause, check"
+		echo "  8) Revert the last change in Cloudflare"
+		echo "  9) Back to being a copy - the whole server or chosen accounts"
+		echo "  0) Exit"
 		read -r -p "Choice: " a || exit 0
 		case "$a" in
 			1) sub do_setup ;;
@@ -2246,13 +4190,14 @@ do_menu() {
 			3) DRY="no" sub do_sync ;;
 			4) sub do_status ;;
 			5)
-				read -r -p "  Every how many minutes (5, 10, 15, 20, 30, 60...) or off: " m || exit 0
+				read -r -p "  Every how many minutes (1, 2, 5, 10, 15, 30, 60...) or off: " m || exit 0
 				[ -n "$m" ] && sub do_timer "$m"
 				;;
-			6) sub do_takeover ;;
-			7) sub do_cf_undo ;;
-			8) sub do_standby ;;
-			9 | q | Q) exit 0 ;;
+			6) sub menu_takeover ;;
+			7) menu_auto ;;
+			8) sub do_cf_undo ;;
+			9) sub do_standby ;;
+			0 | q | Q) exit 0 ;;
 		esac
 	done
 }
@@ -2278,6 +4223,7 @@ main() {
 			--cf-token-file)
 				CF_TOKEN_FILE="${1:-}"
 				shift || die "--cf-token-file needs a path to a file."
+				ENVSET[CF_TOKEN_FILE]="$CF_TOKEN_FILE"
 				;;
 			--cf-old-ip)
 				CF_OLD_IP="${1:-}"
@@ -2294,11 +4240,17 @@ main() {
 			*)
 				if [ -z "$cmd" ]; then
 					cmd="$a"
-				elif [ "$cmd" = "sync" ]; then
+				elif [[ "$cmd" =~ ^(sync|takeover|promote|standby|demote)$ ]]; then
 					[[ "$a" =~ $RE_USER ]] || die "Invalid account name: '$a'"
-					ARGS_USERS+=("$a")
+					in_list "$a" "${ARGS_USERS[*]:-}" || ARGS_USERS+=("$a")
 				elif [ "$cmd" = "timer" ] && [ -z "${TIMER_ARG:-}" ]; then
 					TIMER_ARG="$a"
+				elif [ "$cmd" = "attack" ] && [ -z "${AUTO_ARG:-}" ]; then
+					AUTO_ARG="$a"
+				elif [ "$cmd" = "auto" ] && [ -z "${AUTO_ARG:-}" ]; then
+					AUTO_ARG="$a"
+				elif [ "$cmd" = "auto" ] && [ "$AUTO_ARG" = "pause" ] && [ -z "$AUTO_ARG2" ]; then
+					AUTO_ARG2="$a"
 				else
 					die "Unneeded argument: $a (see $SELF --help)"
 				fi
@@ -2314,11 +4266,17 @@ main() {
 		sync) do_sync ;;
 		status) do_status ;;
 		timer) do_timer "${TIMER_ARG:-}" ;;
-		takeover) do_takeover ;;
+		takeover | promote) do_takeover ;;
+		auto) do_auto "${AUTO_ARG:-}" "$AUTO_ARG2" ;;
+		watch) do_watch ;;
 		cf-undo) do_cf_undo ;;
-		standby) do_standby ;;
+		unfreeze) do_unfreeze ;;
+		attack) do_attack "${AUTO_ARG:-}" ;;
+		standby | demote) do_standby ;;
 		*) die "Unknown command: $cmd (see $SELF --help)" ;;
 	esac
 }
 TIMER_ARG=""
+AUTO_ARG=""
+AUTO_ARG2=""
 main "$@"

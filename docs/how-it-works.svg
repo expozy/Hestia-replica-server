@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 975" width="1200" height="975" font-family="Arial, Helvetica, sans-serif" role="img" aria-label="How hestia-standby works: normal operation, after a takeover, and what the check does in each situation"><defs><marker id="g" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker><marker id="b" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d4ed8"/></marker><marker id="n" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9ca3af"/></marker></defs><rect x="0" y="0" width="1200" height="975" rx="0" fill="#ffffff" stroke="none" stroke-width="2"/>
+<text x="40" y="48" font-size="28" fill="#111827" font-weight="700" text-anchor="start">hestia-standby: how it works</text>
+<rect x="30" y="72" width="555" height="410" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="2"/>
+<text x="52" y="106" font-size="20" fill="#111827" font-weight="700" text-anchor="start">1. Normal operation</text>
+<rect x="615" y="72" width="555" height="410" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="2"/>
+<text x="637" y="106" font-size="20" fill="#111827" font-weight="700" text-anchor="start">2. After a takeover</text>
+<rect x="60" y="130" width="150" height="64" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
+<text x="135.0" y="168.0" font-size="18" fill="#1f2937" font-weight="700" text-anchor="middle">Visitors</text>
+<rect x="330" y="130" width="225" height="64" rx="12" fill="#fff7ed" stroke="#f59e0b" stroke-width="2"/>
+<text x="442.5" y="158.0" font-size="18" fill="#1f2937" font-weight="700" text-anchor="middle">Cloudflare</text>
+<text x="442.5" y="179.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">DNS records, proxied</text>
+<path d="M210 162 H320" fill="none" stroke="#15803d" stroke-width="3.5" marker-end="url(#g)"/>
+<rect x="645" y="130" width="150" height="64" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
+<text x="720.0" y="168.0" font-size="18" fill="#1f2937" font-weight="700" text-anchor="middle">Visitors</text>
+<rect x="915" y="130" width="225" height="64" rx="12" fill="#fff7ed" stroke="#f59e0b" stroke-width="2"/>
+<text x="1027.5" y="158.0" font-size="18" fill="#1f2937" font-weight="700" text-anchor="middle">Cloudflare</text>
+<text x="1027.5" y="179.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">DNS records, proxied</text>
+<path d="M795 162 H905" fill="none" stroke="#15803d" stroke-width="3.5" marker-end="url(#g)"/>
+<rect x="330" y="345" width="225" height="92" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+<text x="442.5" y="377.0" font-size="18" fill="#1f2937" font-weight="700" text-anchor="middle">Live server</text>
+<text x="442.5" y="398.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">serves the sites</text>
+<text x="442.5" y="419.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">only read from</text>
+<rect x="60" y="345" width="170" height="92" rx="12" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2"/>
+<text x="145.0" y="377.0" font-size="18" fill="#1f2937" font-weight="700" text-anchor="middle">Replica</text>
+<text x="145.0" y="398.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">full copy</text>
+<text x="145.0" y="419.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">cron jobs suspended</text>
+<path d="M455 194 V335" fill="none" stroke="#15803d" stroke-width="3.5" marker-end="url(#g)"/>
+<text x="467" y="270" font-size="14" fill="#15803d" font-weight="600" text-anchor="start">visits</text>
+<path d="M330 391 H240" fill="none" stroke="#1d4ed8" stroke-width="3.5" marker-end="url(#b)"/>
+<text x="60" y="262" font-size="14" fill="#1d4ed8" font-weight="600" text-anchor="start">Replica pulls over SSH, every</text>
+<text x="60" y="282" font-size="14" fill="#1d4ed8" font-weight="600" text-anchor="start">1 min to 24 h: settings, files,</text>
+<text x="60" y="302" font-size="14" fill="#1d4ed8" font-weight="600" text-anchor="start">mail, databases</text>
+<text x="52" y="466" font-size="14" fill="#4b5563" font-weight="400" text-anchor="start">The replica also checks the live server every minute (if turned on).</text>
+<rect x="915" y="345" width="225" height="92" rx="12" fill="#f3f4f6" stroke="#9ca3af" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="1027.5" y="387.0" font-size="18" fill="#6b7280" font-weight="700" text-anchor="middle">Old live server</text>
+<text x="1027.5" y="408.0" font-size="14" fill="#6b7280" font-weight="400" text-anchor="middle">down, or its data is old</text>
+<rect x="645" y="345" width="170" height="92" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+<text x="730.0" y="377.0" font-size="18" fill="#1f2937" font-weight="700" text-anchor="middle">Replica</text>
+<text x="730.0" y="398.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">now serves the sites</text>
+<text x="730.0" y="419.0" font-size="14" fill="#4b5563" font-weight="400" text-anchor="middle">cron jobs running</text>
+<path d="M975 194 V262 H730 V335" fill="none" stroke="#15803d" stroke-width="3.5" marker-end="url(#g)"/>
+<text x="745" y="250" font-size="14" fill="#15803d" font-weight="600" text-anchor="start">records switched here</text>
+<path d="M1055 194 V268" fill="none" stroke="#9ca3af" stroke-width="3.5" stroke-dasharray="7 6" marker-end="url(#n)"/>
+<path d="M1043 288 l24 24 m0 -24 l-24 24" stroke="#b91c1c" stroke-width="4"/>
+<path d="M853 379 l24 24 m0 -24 l-24 24" stroke="#b91c1c" stroke-width="4"/>
+<text x="865" y="366" font-size="14" fill="#b91c1c" font-weight="600" text-anchor="middle">no copying</text>
+<text x="637" y="466" font-size="14" fill="#4b5563" font-weight="400" text-anchor="start">It never switches back by itself.</text>
+<text x="40" y="526" font-size="20" fill="#111827" font-weight="700" text-anchor="start">3. What the check does, when automatic takeover is on</text>
+<rect x="30" y="546" width="1140" height="44" rx="0" fill="#e2e8f0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="574.0" font-size="16" fill="#111827" font-weight="700" text-anchor="start">Seen for the set time (2 to 120 min)</text>
+<text x="630" y="574.0" font-size="16" fill="#111827" font-weight="700" text-anchor="start">What happens</text>
+<rect x="30" y="590" width="1140" height="54" rx="0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="623.0" font-size="16" fill="#111827" font-weight="400" text-anchor="start">Outage: no SSH, no web, and Cloudflare cannot reach the sites</text>
+<circle cx="612" cy="617.0" r="7" fill="#15803d"/>
+<text x="630" y="623.0" font-size="16" fill="#111827" font-weight="600" text-anchor="start">Takes over, if the sites work on the replica</text>
+<rect x="30" y="644" width="1140" height="54" rx="0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="677.0" font-size="16" fill="#111827" font-weight="400" text-anchor="start">Site errors (5xx) while the server is alive</text>
+<circle cx="612" cy="671.0" r="7" fill="#b45309"/>
+<text x="630" y="677.0" font-size="16" fill="#111827" font-weight="600" text-anchor="start">Notifies; takes over only if you turned that on</text>
+<rect x="30" y="698" width="1140" height="54" rx="0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="731.0" font-size="16" fill="#111827" font-weight="400" text-anchor="start">Page changed (watched text is gone)</text>
+<circle cx="612" cy="725.0" r="7" fill="#b45309"/>
+<text x="630" y="731.0" font-size="16" fill="#111827" font-weight="600" text-anchor="start">Stops copying at once; takeover only if you turned that on</text>
+<rect x="30" y="752" width="1140" height="54" rx="0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="785.0" font-size="16" fill="#111827" font-weight="400" text-anchor="start">Server alive but overloaded (may be a DDoS)</text>
+<circle cx="612" cy="779.0" r="7" fill="#b45309"/>
+<text x="630" y="785.0" font-size="16" fill="#111827" font-weight="600" text-anchor="start">No takeover; Under Attack mode only if you turned that on</text>
+<rect x="30" y="806" width="1140" height="54" rx="0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="839.0" font-size="16" fill="#111827" font-weight="400" text-anchor="start">Only the link between the servers is broken</text>
+<circle cx="612" cy="833.0" r="7" fill="#1d4ed8"/>
+<text x="630" y="839.0" font-size="16" fill="#111827" font-weight="600" text-anchor="start">Nothing; the sites still answer through Cloudflare</text>
+<rect x="30" y="860" width="1140" height="54" rx="0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="893.0" font-size="16" fill="#111827" font-weight="400" text-anchor="start">The replica itself has no network</text>
+<circle cx="612" cy="887.0" r="7" fill="#1d4ed8"/>
+<text x="630" y="893.0" font-size="16" fill="#111827" font-weight="600" text-anchor="start">Nothing; not counted</text>
+<text x="40" y="950" font-size="16" fill="#4b5563" font-weight="400" text-anchor="start">By hand, at any time: takeover (whole server or chosen accounts). Cloudflare is changed only after you say yes.</text></svg>
