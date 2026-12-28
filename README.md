@@ -6,6 +6,10 @@ Version 1.1 (2026-12-28) · Tags: #replica · #replica hestia panel
 
 It is a copy made at intervals, not real-time replication and not a cluster: whatever was written on the live server after the last copy is not on the replica when it fails. `status` shows how far behind it is.
 
+> **Nothing is changed on your live server.** The script runs only on the second server (the replica) and only reads from the live one: accounts, files, mail, databases and settings there stay as they are. The one thing added there is the replica's SSH key, once, during setup.
+>
+> **On the replica, the copied accounts are overwritten.** Cloudflare is separate from both servers: its DNS records are changed only at takeover, and its Under Attack setting only if you use that mode. Each change happens after you say yes, or automatically if you turned that on.
+
 > **Status: tested in a lab, not yet on a production pair.** See "How it was tested" before you rely on it. Try it with one small account first.
 
 ## How it works
